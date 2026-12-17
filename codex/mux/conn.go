@@ -282,7 +282,7 @@ func (c *svcConn) dispatch(m *msg) {
 		}
 	case "models":
 		if c.kind == KindShim {
-			c.svc.reportModels(m.Models)
+			c.svc.reportModels(c, m.Models)
 		}
 	case "capacity":
 		if c.kind == KindShim {

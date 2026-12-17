@@ -152,6 +152,7 @@ type ServiceInfo struct {
 	Vision    bool      `json:"vision"`
 	Efforts   []string  `json:"efforts,omitempty"`
 	Models    []string  `json:"models,omitempty"`
+	Withdrawn bool      `json:"withdrawn,omitempty"`
 }
 
 func (e *Service) Info() ServiceInfo {
@@ -165,6 +166,7 @@ func (e *Service) infoLocked() ServiceInfo {
 		Name: e.name, Kind: e.kind, State: e.state, Reason: e.reason, Device: e.cfg.Device, Ctx: e.cfg.Ctx,
 		Since: e.since.Format(time.RFC3339), Last: e.last, Progress: e.progress, Log: e.logPath, Up: e.desired,
 		Active: e.active, Queued: e.queued, Vision: e.cfg.Vision, Efforts: e.cfg.Efforts, Models: e.models,
+		Withdrawn: e.kind == KindShim && e.models != nil && len(e.models) == 0,
 	}
 	if e.device != "" && in.Device == "" {
 		in.Device = e.device
@@ -279,11 +281,13 @@ func (e *Service) CapacitySnapshot() (string, CapacityFacts, time.Time, int) {
 	return e.state, e.capacity, e.since, slots
 }
 
-// reportModels keeps the models a shim read from its provider. They outlive the shim's socket: a provider
-// that is down still offers them.
-func (e *Service) reportModels(models []string) {
+// A missing list means unknown. An explicit empty list withdraws the route
+// until its next offer. Ignore reports from a superseded connection.
+func (e *Service) reportModels(c *svcConn, models []string) {
 	e.mu.Lock()
-	e.models = models
+	if e.conn == c && models != nil {
+		e.models = models
+	}
 	e.mu.Unlock()
 }
 
