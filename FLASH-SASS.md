@@ -67,3 +67,26 @@ describes the corresponding device and request states.
 FlashNext [checks tensor extents](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L98-L133)
 when loading a full model and [addresses the mapped PLE rows](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L1796-L1847)
 directly. The old zero-fill path was specific to `FLASH_PLE_DISK`.
+
+## Sparse attention and request reuse
+
+The old [whole-model acceptance map](https://github.com/nm-z/kernels/blob/6144f41/validation/issue9/ACCEPTANCE.md)
+distinguishes a nine-position run with a one-block budget from the 512-block
+experiment. The former exercised all 48 layers and both KV placements.
+The large-depth component captures used synthetic history. The full
+2,055-position scalar reference reached a durable checkpoint at position 1,248.
+
+Two independent failures in this engine matter when interpreting the runs.
+
+- [Paired reuse](https://github.com/nm-z/kernels/blob/6144f41/validation/issue9/whole-model-3902787/README.md#L122-L129)
+  changed recurrent and logit hashes after 14 passing requests. Scalar mode
+  passed 16 in that run. One later clean matrix could not establish repeatability.
+- [The scalar B512 run](https://github.com/nm-z/kernels/blob/6144f41/validation/issue9/whole-model-e2ff58f/README.md#L154-L191)
+  faulted on die 4. The 1,057 completed positions came from die 0. The
+  [bounded phase recorder](https://github.com/nm-z/kernels/blob/6144f41/validation/issue110/README.md)
+  preserves the last observed dispatch, which can precede a fault.
+
+The [FlashNext production runs](https://github.com/nm-z/flashnext/blob/44af5c1/PLAN.md#L1127-L1142)
+selected 512 of 544 blocks on all dies at 2,176 tokens. At 4,096 input tokens
+the 16 output IDs matched the sparse reference. Dense attention diverged
+on the third output. This comparison does not measure checkpoint quality.
