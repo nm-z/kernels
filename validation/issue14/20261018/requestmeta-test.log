@@ -1,6 +1,0 @@
-argv: ["/tmp/flash-issue14-request-meta-test"]
-exit: 0
-stdout:
-request_meta_test: ok
-
-stderr:

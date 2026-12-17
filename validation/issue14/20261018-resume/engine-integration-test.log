@@ -1,6 +1,0 @@
-argv: ["env","LD_LIBRARY_PATH=/home/nate/codex/flash-issue14-evidence-20261018/resume/final-cpu/cuda-stub","/home/nate/codex/flash-issue14-20261018/kern/bench_engine_trace_test","/home/nate/codex/flash-issue14-evidence-20261018/resume/final-cpu/engine-cpu-trace.txt"]
-exit: 0
-stdout:
-bench_engine_trace_test: ok
-
-stderr:

@@ -1,5 +1,0 @@
-argv: ["cc","-std=c11","-Wall","-Wextra","-Werror","-pedantic","kern/request_meta_test.c","-o","/tmp/flash-issue14-request-meta-test"]
-exit: 0
-stdout:
-
-stderr:

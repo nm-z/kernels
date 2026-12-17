@@ -1,5 +1,0 @@
-argv: ["cc","-std=c11","-Wall","-Wextra","-Werror","-pedantic","kern/request_meta_test.c","-o","/home/nate/codex/flash-issue14-evidence-20261018/resume/final-cpu/request_meta_test"]
-exit: 0
-stdout:
-
-stderr:
