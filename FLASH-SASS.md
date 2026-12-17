@@ -163,3 +163,13 @@ calculations. Collect hardware counters separately from throughput.
 The [integration record](https://github.com/nm-z/kernels/tree/0f99c0a/validation/issue14/20261018-resume)
 covers request metadata and trace parsing. The older depth series predates
 this runner and cannot validate its missing GPU campaign.
+
+## Hyper-connection phases
+
+The [16-work-unit proposal](https://github.com/nm-z/kernels/blob/0bd36c5/validation/issue53/README.md)
+kept all 90 generated IDs on the four fixed prompts. In the
+[recorded comparison](https://github.com/nm-z/kernels/blob/0bd36c5/validation/issue53/gates/live-summary.json)
+the largest phase sum fell from 9.0819 to 8.4960 ms/token. Every candidate
+sample exceeded 4 ms. Short-context decode averaged 36.32 tokens/s against
+the 38 tokens/s requirement. The performance gates failed, so the candidate
+is preserved for reference only.
