@@ -122,3 +122,31 @@ fixture's `indexer-capture` directory and a new output filename. The reference
 ID stream has SHA-256 `34e5dd03799e0bcb44d6495d1f95f1cd31e7a57295d1154131a4ef694de63153`.
 This check isolates the indexer. The [full-model protocol](https://github.com/nm-z/kernels/blob/767c351/MODEL_QUALITY.md)
 also needs teacher-forced logits and held-out inputs.
+
+## Decode depth
+
+The original 36, 28 and 19 tokens/s note lacks a reproducible executable
+identity. Its implied increase from 3,100 to 8,000 tokens was 16.92 ms/token.
+The [matched runs](https://github.com/nm-z/kernels/blob/39a6f2b/DECODE_INVESTIGATION.md)
+did not reproduce it.
+
+| KV placement | 3,100 tokens | 8,000 tokens | Increase |
+| --- | ---: | ---: | ---: |
+| Host | 35.011 ms | 35.350 ms | 0.340 ms |
+| VRAM | 31.924 ms | 32.330 ms | 0.406 ms |
+
+Each value is the median of five per-run means for 128 steady decode
+intervals, with tracing enabled. The untraced series had different clocks.
+At revision `39a6f2b`, run these commands inside `validation/issue10` to
+verify the archive and recalculate each median from the raw intervals.
+
+```sh
+jq -r 'to_entries[] | .value.sha256 + "  " + .key' IDENTITIES.json | sha256sum --strict --quiet -c -
+gzip -dc traced.json.gz | jq -c '
+	.runs | group_by(.placement,.depth)[]
+	| [.[0].placement, .[0].depth, (map(.intervals_ns | add / length / 1000000) | sort | .[2])]'
+```
+
+The [inventory](https://github.com/nm-z/kernels/blob/39a6f2b/validation/issue10/acceptance.json)
+records capacity skips at 65,000 and 262,000 tokens and the remaining
+provenance gaps. Component counters cannot attribute a full-model slowdown.
