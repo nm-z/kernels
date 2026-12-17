@@ -3,6 +3,7 @@
 The recorder moved to [nm-z/gpuq](https://github.com/nm-z/gpuq).
 Use the installed `ssh archy gpuq` for GPU jobs. The old
 `tools/gpuq` tree predates the Julia engine and is no longer shipped.
+See the [Flash-SASS measurements](FLASH-SASS.md) to interpret recordings from that engine.
 
 ## Concurrent writers
 
