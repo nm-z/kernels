@@ -42,3 +42,18 @@ in `gpuq jobs`. Inspect `gpuq job NEW_ID` and `gpuq logs NEW_ID` together.
 A staging rejection has a `runner_error` and no start time. When the owner
 vanishes before launch, a listing marks the run `abandoned` with a lifecycle
 entry. Neither outcome measures a kernel.
+
+## A command ended but the queue still looks busy
+
+Use `gpuq status` to distinguish a running owner from a private artifact
+import. A runner releases its lease after shared snapshots and external
+captures. A later job can run while the earlier job is still recording
+private artifacts. A process that inherited fd 9 cannot prolong the lease
+once the owning runner unlocks it.
+
+For a persistent engine launch, redirect its streams and use
+`gpuq run --no-wait-children -- COMMAND`. Inspect `gpuq logs JOB_ID` for
+surviving pipe holders. The default capture grace period is 250 ms.
+For a hung live job, inspect the owner's wait channel and use
+`gpuq cancel JOB_ID` for a job you own. Removing a live lock can let
+GPU workloads overlap.
