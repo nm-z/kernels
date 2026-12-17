@@ -18,3 +18,17 @@ For [#95](https://github.com/nm-z/kernels/issues/95), the
 uses private databases and requires only SQLite and a C compiler. It
 reproduces `SQLITE_BUSY_SNAPSHOT` with deferred transactions and observes
 the metric writer wait with immediate transactions.
+
+## Writer contention during capture
+
+If a run ends with `capture_failed`, inspect `gpuq logs JOB_ID` for
+`runner_error` before attributing a signal or a failed validation to a
+device. A competing writer that already has a write transaction is a
+different case from a stale snapshot. Current GPUQ gives active captures
+up to 300 seconds for the lock. Keep unrelated write transactions short.
+
+The [#102 contention case](https://github.com/nm-z/kernels/blob/5b499b9/validation/issue102/lock_repro.c)
+holds a private WAL writer for 18 seconds during a 22-second CPU job.
+To repeat it against a checkout of the recorder, compile with `-lsqlite3`
+and run `./lock_repro regression /absolute/path/to/gpuq.rb "$PWD/lock_repro"`.
+It provides its own database, queue and lock.
