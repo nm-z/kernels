@@ -150,3 +150,16 @@ gzip -dc traced.json.gz | jq -c '
 The [inventory](https://github.com/nm-z/kernels/blob/39a6f2b/validation/issue10/acceptance.json)
 records capacity skips at 65,000 and 262,000 tokens and the remaining
 provenance gaps. Component counters cannot attribute a full-model slowdown.
+
+## Matching two engine runs
+
+The [two-core runner](https://github.com/nm-z/kernels/blob/0f99c0a/BENCHMARK.md)
+takes separate host-KV and VRAM-KV sockets. Record the loaded executable,
+library, cubin, model shards, exact token IDs, output reference and launch
+settings for each. Join the trace to the same request ID. A missing host
+clock boundary carries zero as a sentinel, so exclude it from elapsed-time
+calculations. Collect hardware counters separately from throughput.
+
+The [integration record](https://github.com/nm-z/kernels/tree/0f99c0a/validation/issue14/20261018-resume)
+covers request metadata and trace parsing. The older depth series predates
+this runner and cannot validate its missing GPU campaign.
