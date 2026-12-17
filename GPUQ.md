@@ -1,0 +1,44 @@
+# Running measurements through GPUQ
+
+The recorder moved to [nm-z/gpuq](https://github.com/nm-z/gpuq).
+Use the installed `ssh archy gpuq` for GPU jobs. The old
+`tools/gpuq` tree predates the Julia engine and is no longer shipped.
+
+## Concurrent writers
+
+Inside a queued job, use `gpuq put LABEL` for documents and
+`gpuq emit NAME UNIT VALUE` for metrics. Both inherit the run ID and
+database. Keep the recorder at or after nm-z/gpuq commit `9e8b25d`.
+The document identity check and insert need one immediate transaction.
+A busy timeout alone cannot upgrade a stale WAL snapshot after a separate
+writer commits.
+
+For [#95](https://github.com/nm-z/kernels/issues/95), the
+[two-writer reproducer](https://github.com/nm-z/kernels/blob/b846d67/tools/gpuq/sqlite_transaction_test.c)
+uses private databases and requires only SQLite and a C compiler. It
+reproduces `SQLITE_BUSY_SNAPSHOT` with deferred transactions and observes
+the metric writer wait with immediate transactions.
+
+## Writer contention during capture
+
+If a run ends with `capture_failed`, inspect `gpuq logs JOB_ID` for
+`runner_error` before attributing a signal or a failed validation to a
+device. A competing writer that already has a write transaction is a
+different case from a stale snapshot. Current GPUQ gives active captures
+up to 300 seconds for the lock. Keep unrelated write transactions short.
+
+The [#102 contention case](https://github.com/nm-z/kernels/blob/5b499b9/validation/issue102/lock_repro.c)
+holds a private WAL writer for 18 seconds during a 22-second CPU job.
+To repeat it against a checkout of the recorder, compile with `-lsqlite3`
+and run `./lock_repro regression /absolute/path/to/gpuq.rb "$PWD/lock_repro"`.
+It provides its own database, queue and lock.
+
+## Rerun did not start
+
+Keep stderr from `ssh archy gpuq rerun JOB_ID`. If the history could not be
+opened, stderr carries the SQLite exception and path even when there is no
+new row. If admission succeeded, locate the new ID by its `replay_of` field
+in `gpuq jobs`. Inspect `gpuq job NEW_ID` and `gpuq logs NEW_ID` together.
+A staging rejection has a `runner_error` and no start time. When the owner
+vanishes before launch, a listing marks the run `abandoned` with a lifecycle
+entry. Neither outcome measures a kernel.
