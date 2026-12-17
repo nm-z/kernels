@@ -171,7 +171,14 @@ When `FLASHVIS_SOCK` enables vision in the HTTP frontend, the default
 whole-request deadline is 2,400 seconds to allow a maximum-size image to finish
 encoding and prompt processing after the configured queue wait. Text-only
 service keeps its 300-second default. `FLASHD_REQUEST_MAX_S` overrides either
-default; set it to `0` to disable the deadline.
+default. Set it to `0` to disable the deadline. Archy's text-only deployment
+uses the [1,800-second override](ops/systemd-user/flashd.request-limit.conf).
+
+Streaming requests with `return_progress: true` receive a `prompt_progress`
+object in a chunk with empty `choices` when the engine reports a prefill
+round. The counts cover prompt positions, including positions restored
+from the prefix cache. Updates are at least 500 milliseconds apart.
+Other clients receive the same stream as before.
 
 The C adapter targets the installed llama.cpp CUDA ABI at
 `fcac19079f3f2985fe74ed845f0880e7e9a8030a`. Build using headers and libraries
