@@ -197,6 +197,7 @@ func prepareChat(body []byte, sc *ServiceConfig) (*prepared, *apiError) {
 		return nil, aerr
 	}
 	p := &prepared{chat: true, model: sc.Name, toolInfo: map[string]*toolInfo{}}
+	p.metadata = clientMetadata(top["client_metadata"])
 	if v, ok := top["return_progress"]; ok && !isNull(v) {
 		if err := json.Unmarshal(v, &p.returnProgress); err != nil {
 			return nil, badRequest("invalid_return_progress", "return_progress", "return_progress must be a boolean")

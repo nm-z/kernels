@@ -72,9 +72,30 @@ type prepared struct {
 	tools          []any
 	toolInfo       map[string]*toolInfo
 	images         []imageData
-	compact        bool // the input ended in compaction_trigger: the answer is a summary of the conversation
-	chat           bool // the request came in as /v1/chat/completions: the answer goes out as chat completion chunks
-	returnProgress bool // request empty-choice prompt progress chunks on an engine chat stream
+	compact        bool   // the input ended in compaction_trigger: the answer is a summary of the conversation
+	chat           bool   // the request came in as /v1/chat/completions: the answer goes out as chat completion chunks
+	returnProgress bool   // request empty-choice prompt progress chunks on an engine chat stream
+	sessionID      string // stable conversation key when the client supplies one
+}
+
+// Both HTTP formats carry client_metadata. Keep string values only, including
+// mux_reroute on a repeated Codex request.
+func clientMetadata(raw json.RawMessage) map[string]string {
+	var entries map[string]json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var metadata map[string]string
+	for k, v := range entries {
+		var value string
+		if !isNull(v) && json.Unmarshal(v, &value) == nil {
+			if metadata == nil {
+				metadata = make(map[string]string)
+			}
+			metadata[k] = value
+		}
+	}
+	return metadata
 }
 
 // chatFn / chatTool are the OpenAI chat tool shape, with a stable field order (it is part of the prompt).
@@ -153,22 +174,7 @@ func prepare(body []byte, sc *ServiceConfig) (*prepared, *apiError) {
 		}
 	}
 
-	// client_metadata goes to a shim as the run's metadata, e.g. the route a request sent again
-	// was moved off (Codex /reroute: mux_reroute). Entries that are not strings are not passed.
-	if v, ok := top["client_metadata"]; ok && !isNull(v) {
-		var entries map[string]json.RawMessage
-		if json.Unmarshal(v, &entries) == nil {
-			for key, raw := range entries {
-				var s string
-				if json.Unmarshal(raw, &s) == nil {
-					if p.metadata == nil {
-						p.metadata = map[string]string{}
-					}
-					p.metadata[key] = s
-				}
-			}
-		}
-	}
+	p.metadata = clientMetadata(top["client_metadata"])
 
 	cb := &chatBuilder{vision: sc.Vision, tools: p.toolInfo}
 	var instr string

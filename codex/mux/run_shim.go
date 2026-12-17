@@ -165,7 +165,11 @@ func (s *Server) executeShim(ctx context.Context, svc *Service, conn *svcConn, q
 	if metadata == nil {
 		metadata = map[string]string{}
 	}
-	if err := conn.send(map[string]any{"op": "run", "id": id, "messages": q.msgs, "tools": tools, "effort": effort, "model": want, "images": images, "metadata": metadata}); err != nil {
+	message := map[string]any{"op": "run", "id": id, "messages": q.msgs, "tools": tools, "effort": effort, "model": want, "images": images, "metadata": metadata}
+	if q.pr.sessionID != "" {
+		message["session_id"] = q.pr.sessionID
+	}
+	if err := conn.send(message); err != nil {
 		res.err = &apiError{Status: http.StatusServiceUnavailable, Type: "server_error", Code: "service_unavailable", Message: fmt.Sprintf("model %s: cannot reach the shim: %v", svc.name, err)}
 		return res
 	}

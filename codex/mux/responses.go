@@ -59,6 +59,18 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, svc *Service, 
 		return
 	}
 	if svc.kind == KindShim {
+		// Explicit provider sessions take precedence. A Codex thread identifies
+		// the conversation even when several threads share a client session.
+		for _, value := range []string{
+			r.Header.Get("X-LLM-Mux-Provider-Session"), pr.metadata["thread_id"], pr.metadata["session_id"],
+			r.Header.Get("X-Session-Id"), r.Header.Get("Session_ID"), r.Header.Get("Session-Id"),
+			r.Header.Get("X-LLM-Mux-Session-Id"), r.Header.Get("X-LLM-Mux-Conversation-Id"),
+		} {
+			if id := strings.TrimSpace(value); id != "" && !strings.ContainsAny(id, "\r\n\x00") {
+				pr.sessionID = id
+				break
+			}
+		}
 		s.respondShim(w, r, svc, conn, pr)
 		return
 	}

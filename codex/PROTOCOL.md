@@ -122,6 +122,17 @@ the service alone), `metadata` (the string entries of the request's `client_meta
 has none; Codex's `/reroute` sends the request again with `mux_reroute`, the `PROVIDER/MODEL` route
 the user moved it off, which an auto shim reports to its router as a failed attempt).
 
+The optional `session_id` on a shim run identifies a client conversation.
+For Chat Completions and Responses, mux uses the first nonblank value from
+`X-LLM-Mux-Provider-Session`, `client_metadata.thread_id` and
+`client_metadata.session_id`. It also accepts the router's session headers
+as fallbacks in this order, `X-Session-Id`, `Session_ID`, `Session-Id`,
+`X-LLM-Mux-Session-Id`, `X-LLM-Mux-Conversation-Id`. Without one it omits
+the field. A shim can
+scope saved conversation state by provider and session. The client supplies
+this key, so it carries no authorization. Use the distinct run `id` for
+streaming and cancellation, including for simultaneous runs in one session.
+
 ### embed: an embedding server
 
 | embed → mux | fields |
