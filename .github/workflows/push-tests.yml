@@ -8,55 +8,58 @@ permissions:
   contents: read
 
 jobs:
-  tests:
-    name: Host checks and queued GPU smoke test
-    # Register this runner on engi with dsh access to benji and the `archy` SSH alias.
-    runs-on: [self-hosted, linux, x64, engi, gpuq]
-    timeout-minutes: 360
+  mux:
+    name: Mux compaction and events
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: codex/go.mod
+          cache-dependency-path: codex/go.sum
+      - name: Exercise compaction and event replay
+        working-directory: codex
+        run: go test -count=1 -run '^(TestContextLengthExceeded|TestCompactionRoundTrip|TestCompactionRefusals|TestFitCompactionDropsOldestFirst|TestEventsDBRecordsAndReplays)$' ./mux
 
-      - name: Run CPU tests and build the GPU smoke test on benji
+  gpuq:
+    name: CUDA through GPUQ
+    if: github.repository == 'nm-z/kernels' && vars.GPUQ_RUNNER != ''
+    runs-on: [self-hosted, linux, x64, "${{ vars.GPUQ_RUNNER || 'gpuq' }}"]
+    timeout-minutes: 60
+    env:
+      LABEL: push-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: test/gpuq-cuda.c
+          sparse-checkout-cone-mode: false
+      - name: Build the CUDA program
+        run: |
+          cuda=${CUDA_HOME:-/opt/cuda}
+          cc -std=c11 -O2 -Wall -Wextra -I"$cuda/include" test/gpuq-cuda.c \
+            -L"$cuda/lib64/stubs" -lcuda -o "$RUNNER_TEMP/$LABEL"
+      - name: Submit to the remote queue
         shell: bash
         run: |
           set -euo pipefail
-          dsh build --host benji -- bash -eu -o pipefail -c '
-            make -C ref test-q2-guard test-attn-contract
-            make -C kern test-quant-range
-            cc -std=c11 -O2 -Wall -Wextra \
-              -I/opt/cuda/include \
-              -o kern/gpuq_smoke_test tools/gpuq/gpu_smoke.c -lcuda
-          ' --artifact kern/gpuq_smoke_test
-
-      - name: Stage and submit the GPU smoke test
-        env:
-          GPUQ_STAGE: /tmp/flash-sass-gpuq-smoke-${{ github.sha }}
-          GPUQ_LABEL: flash-sass-push-${{ github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          scp kern/gpuq_smoke_test "archy:${GPUQ_STAGE}"
-          ssh archy chmod 700 "${GPUQ_STAGE}"
-          ssh archy gpuq run --name "${GPUQ_LABEL}" --timeout 30 -- "${GPUQ_STAGE}"
-
-      - name: Show GPUQ output on failure
+          remote='codex/kernels-gpuq/'"$LABEL"
+          ssh -o BatchMode=yes archy 'mkdir -p -m 700 codex/kernels-gpuq'
+          scp -B "$RUNNER_TEMP/$LABEL" "archy:$remote"
+          ssh -o BatchMode=yes archy "chmod 700 '$remote' && gpuq run --name '$LABEL' --timeout 30 -- \"\$HOME/$remote\""
+      - name: Show the recorded failure
         if: failure()
         continue-on-error: true
-        env:
-          GPUQ_LABEL: flash-sass-push-${{ github.sha }}
-        shell: bash
         run: |
-          set -euo pipefail
-          job_id=$(ssh archy "gpuq query 'SELECT id FROM jobs WHERE label=\"${GPUQ_LABEL}\" ORDER BY submitted_ns DESC LIMIT 1'" | jq -r '.[0].id // empty')
-          if [[ -n "${job_id}" ]]; then
-            ssh archy gpuq logs "${job_id}"
-          else
-            echo "No GPUQ job was found for ${GPUQ_LABEL}"
+          id=$(ssh -o BatchMode=yes archy "gpuq query \"SELECT id FROM jobs WHERE label='$LABEL' ORDER BY submitted_ns DESC LIMIT 1\"" | jq -r '.[0].id // empty')
+          if [[ "$id" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            ssh -o BatchMode=yes archy "gpuq logs '$id'"
           fi
-
-      - name: Remove staged GPU smoke test
+      - name: Remove this run's binaries
         if: always()
-        env:
-          GPUQ_STAGE: /tmp/flash-sass-gpuq-smoke-${{ github.sha }}
-        shell: bash
-        run: ssh archy rm -f -- "${GPUQ_STAGE}"
+        run: |
+          rm -f -- "$RUNNER_TEMP/$LABEL"
+          ssh -o BatchMode=yes archy "rm -f -- 'codex/kernels-gpuq/$LABEL'"
