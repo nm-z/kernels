@@ -18,8 +18,52 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/models", s.handleModels)
 	mux.HandleFunc("/v1/services", s.handleServices)
 	mux.HandleFunc("/v1/services/", s.handleServiceAction)
+	mux.HandleFunc("/v1/capacity", s.handleCapacity)
 	mux.HandleFunc("/v1/events", s.handleEvents)
+	mux.HandleFunc("/health", s.handleHealth)
 	return mux
+}
+
+// A live mux listener is insufficient for embedding clients. Legacy clients
+// omit the model, so require every enabled embed service to accept requests.
+// With no embed services this remains the server liveness check.
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	model := r.URL.Query().Get("model")
+	if model != "" && (s.svcs[model] == nil || s.svcs[model].kind == KindJob) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "unknown_model", "model": model})
+		return
+	}
+	var configured, enabled bool
+	for _, svc := range s.order {
+		if model == "" {
+			if svc.kind != KindEmbed {
+				continue
+			}
+			configured = true
+			if !svc.wantUp() {
+				continue
+			}
+			enabled = true
+		} else if svc.name != model {
+			continue
+		}
+		if conn, state := svc.currentConn(); conn == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "unavailable", "model": svc.name, "state": state,
+			})
+			return
+		}
+	}
+	if configured && !enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "no_enabled_embedding_model"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func methodNotAllowed(w http.ResponseWriter, allow string) {
@@ -45,6 +89,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		} else {
 			m["ctx"] = in.Ctx
 			m["efforts"] = in.Efforts
+			m["models"] = in.Models
 		}
 		data = append(data, m)
 	}
@@ -65,6 +110,70 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": s.serviceInfos()})
+}
+
+// GET /v1/capacity returns mux state and provider-reported facts for every shim.
+func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	sources := make([]map[string]any, 0, len(s.order))
+	for _, e := range s.order {
+		if e.kind != KindShim {
+			continue
+		}
+		state, facts, since, slots := e.CapacitySnapshot()
+		usage, err := s.hub.capacityUsageToday(e.name, time.Now())
+		if err != nil {
+			s.logf("capacity: read provider usage for %s: %v", e.name, err)
+			usage = capacityUsage{}
+		}
+		tokensToday := facts.TokensServedToday
+		tokenBasis := "unreported"
+		if hasCapacityValue(tokensToday) {
+			tokenBasis = "provider_reported"
+		} else if usage.Replies > 0 && usage.TokenReports == usage.Replies {
+			tokensToday = usage.TotalTokens
+			tokenBasis = "provider_reported"
+		} else if usage.Replies > 0 {
+			tokenBasis = "incomplete"
+		} else {
+			tokenBasis = "no_replies"
+		}
+		var reportedTokens, tokenReports any = "", ""
+		if usage.TokenReports > 0 {
+			reportedTokens, tokenReports = usage.TotalTokens, usage.TokenReports
+		}
+		var parallelLimit any = ""
+		parallelBasis := ""
+		if slots > 0 {
+			parallelLimit, parallelBasis = slots, "mux shim slots"
+		}
+		sources = append(sources, map[string]any{
+			"source": e.name, "kind": e.kind, "adapter": "mux shim",
+			"active_sessions": "", "session_cap": "", "configured_session_cap": "",
+			"session_cap_basis": "", "parallel_generation_limit": parallelLimit,
+			"parallel_generation_basis": parallelBasis, "model_states": "",
+			"state": state, "state_at": since.Unix(), "state_basis": "mux service state",
+			"remaining": facts.Remaining, "reset_time": facts.ResetTime,
+			"characters_sent_today": "", "characters_received_today": "",
+			"tokens_served_today": tokensToday, "tokens_served_basis": tokenBasis,
+			"reported_tokens_today": reportedTokens, "token_reports_today": tokenReports,
+			"replies_today": usage.Replies, "errors_today": usage.Errors, "discovery": "",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": sources})
+}
+
+func hasCapacityValue(value any) bool {
+	if value == nil {
+		return false
+	}
+	if text, ok := value.(string); ok {
+		return text != ""
+	}
+	return true
 }
 
 // POST /v1/services/NAME/up and /down

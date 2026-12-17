@@ -74,8 +74,14 @@ func TestShimStreaming(t *testing.T) {
 		}
 	}
 	comp := res.named("response.completed")[0].obj()["response"].(map[string]any)
-	if u := comp["usage"].(map[string]any); u["input_tokens"] != float64(11) || u["output_tokens"] != float64(22) || u["total_tokens"] != float64(33) {
+	if u := comp["usage"].(map[string]any); u["input_tokens"] != float64(11) || u["output_tokens"] != float64(22) {
 		t.Errorf("usage %v", u)
+	} else {
+		for _, field := range []string{"total_tokens", "input_tokens_details", "output_tokens_details"} {
+			if _, ok := u[field]; ok {
+				t.Errorf("shim usage should omit unreported %s: %v", field, u)
+			}
+		}
 	}
 	if comp["status"] != "completed" || comp["model"] != "s" {
 		t.Errorf("response %v", comp)
@@ -266,6 +272,24 @@ func startEmbed(t *testing.T, scenario string) *tenv {
 	e := startMux(t, epSpec{name: "emb", scenario: scenario, kind: KindEmbed})
 	e.waitState("emb", StateUp, 10*time.Second)
 	return e
+}
+
+func TestEmbeddingReadiness(t *testing.T) {
+	e := startEmbed(t, "embed")
+	check := func(path string, want int) {
+		t.Helper()
+		if code, body := e.getAt(e.base, path); code != want {
+			t.Fatalf("%s: got %d %s, want %d", path, code, body, want)
+		}
+	}
+	check("/health", 200)
+	check("/health?model=emb", 200)
+	check("/health?model=unknown", 404)
+	resp := e.post("/v1/services/emb/down", "")
+	resp.Body.Close()
+	e.waitState("emb", StateDown, 10*time.Second)
+	check("/health", 503)
+	check("/health?model=emb", 503)
 }
 
 func TestEmbeddings(t *testing.T) {

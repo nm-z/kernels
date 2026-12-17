@@ -62,7 +62,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, badRequest("invalid_json", "", "the body is not a JSON object"))
 		return
 	}
-	svc := s.resolveModel(probe.Model)
+	svc, want := s.resolveRoute(probe.Model)
 	if svc == nil && probe.Model == "" {
 		writeAPIError(w, badRequest("missing_model", "model", "model is required (this host has no compat_service to default to)"))
 		return
@@ -80,7 +80,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, aerr)
 		return
 	}
+	pr.want = want
 	s.dispatch(w, r, svc, pr)
+}
+
+// resolveRoute finds the service a request names and, for SERVICE/MODEL, the model of that
+// service's provider the run is to be answered with.
+func (s *Server) resolveRoute(name string) (*Service, string) {
+	if svc := s.resolveModel(name); svc != nil {
+		return svc, ""
+	}
+	if cut := strings.IndexByte(name, '/'); cut > 0 {
+		if svc := s.svcs[name[:cut]]; svc != nil && svc.kind == KindShim {
+			return svc, name[cut+1:]
+		}
+	}
+	return nil, ""
 }
 
 // compatService is the service /props and /v1/models describe: the compat service, else the first
@@ -182,6 +197,12 @@ func prepareChat(body []byte, sc *ServiceConfig) (*prepared, *apiError) {
 		return nil, aerr
 	}
 	p := &prepared{chat: true, model: sc.Name, toolInfo: map[string]*toolInfo{}}
+	p.metadata = clientMetadata(top["client_metadata"])
+	if v, ok := top["return_progress"]; ok && !isNull(v) {
+		if err := json.Unmarshal(v, &p.returnProgress); err != nil {
+			return nil, badRequest("invalid_return_progress", "return_progress", "return_progress must be a boolean")
+		}
+	}
 	if v, ok := top["stream"]; ok && !isNull(v) {
 		if err := json.Unmarshal(v, &p.stream); err != nil {
 			return nil, badRequest("invalid_stream", "stream", "stream must be a boolean")
@@ -307,31 +328,41 @@ func (b *chatBuilder) addChatMessage(raw json.RawMessage) *apiError {
 // ---- the answer ----------------------------------------------------------------------------------------------
 
 type chatUsageOut struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-	Details          struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
+	PromptTokens            *int                 `json:"prompt_tokens,omitempty"`
+	CompletionTokens        *int                 `json:"completion_tokens,omitempty"`
+	TotalTokens             *int                 `json:"total_tokens,omitempty"`
+	PromptTokensDetails     *inputTokensDetails  `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *outputTokensDetails `json:"completion_tokens_details,omitempty"`
 }
 
-func newChatUsage(in, out, reasoning int) *chatUsageOut {
-	u := &chatUsageOut{PromptTokens: in, CompletionTokens: out, TotalTokens: in + out}
-	u.Details.ReasoningTokens = reasoning
-	return u
+type inputTokensDetails struct {
+	CachedTokens *int `json:"cached_tokens,omitempty"`
+}
+
+type outputTokensDetails struct {
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
 }
 
 // responsesUsage reads the usage object a Responses-shaped completion carries.
 type responsesUsage struct {
-	InputTokens         int `json:"input_tokens"`
-	OutputTokens        int `json:"output_tokens"`
-	OutputTokensDetails struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
-	} `json:"output_tokens_details"`
+	InputTokens         *int                 `json:"input_tokens"`
+	OutputTokens        *int                 `json:"output_tokens"`
+	TotalTokens         *int                 `json:"total_tokens"`
+	InputTokensDetails  *inputTokensDetails  `json:"input_tokens_details"`
+	OutputTokensDetails *outputTokensDetails `json:"output_tokens_details"`
 }
 
 func (u responsesUsage) chat() *chatUsageOut {
-	return newChatUsage(u.InputTokens, u.OutputTokens, u.OutputTokensDetails.ReasoningTokens)
+	out := &chatUsageOut{
+		PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.TotalTokens,
+	}
+	if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens != nil {
+		out.PromptTokensDetails = &inputTokensDetails{CachedTokens: u.InputTokensDetails.CachedTokens}
+	}
+	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens != nil {
+		out.CompletionTokensDetails = &outputTokensDetails{ReasoningTokens: u.OutputTokensDetails.ReasoningTokens}
+	}
+	return out
 }
 
 type chatChoice struct {
@@ -341,13 +372,22 @@ type chatChoice struct {
 }
 
 type chatChunk struct {
-	ID      string        `json:"id"`
-	Object  string        `json:"object"`
-	Created int64         `json:"created"`
-	Model   string        `json:"model"`
-	Choices []chatChoice  `json:"choices"`
-	Usage   *chatUsageOut `json:"usage,omitempty"`
-	Timings *chatTimings  `json:"timings,omitempty"`
+	ID       string          `json:"id"`
+	Object   string          `json:"object"`
+	Created  int64           `json:"created"`
+	Model    string          `json:"model"`
+	Options  string          `json:"options,omitempty"` // the options the serving model answers with (not an OpenAI field)
+	Choices  []chatChoice    `json:"choices"`
+	Usage    *chatUsageOut   `json:"usage,omitempty"`
+	Timings  *chatTimings    `json:"timings,omitempty"`
+	Progress *promptProgress `json:"prompt_progress,omitempty"`
+}
+
+type promptProgress struct {
+	Total     int     `json:"total"`
+	Cache     int     `json:"cache"`
+	Processed int     `json:"processed"`
+	TimeMS    float64 `json:"time_ms"`
 }
 
 // chatTimings is llama.cpp's timings object, which web chat reads for its speeds. Live (a chunk on every
@@ -418,6 +458,7 @@ func (e *engineStatsEv) live() *chatTimings {
 type chatSink struct {
 	*sseSink
 	id, model string
+	options   string // the options the serving model answers with, when its shim named them
 	created   int64
 	calls     int            // tool calls sent so far
 	stats     *engineStatsEv // the latest engine stats event: the last one before the end has the final numbers
@@ -429,11 +470,25 @@ func newChatSink(w http.ResponseWriter, model string) *chatSink {
 }
 
 func (c *chatSink) chunk(delta map[string]any, finish *string, usage *chatUsageOut, timings *chatTimings) {
-	b, err := json.Marshal(chatChunk{ID: c.id, Object: "chat.completion.chunk", Created: c.created, Model: c.model,
-		Choices: []chatChoice{{Index: 0, Delta: delta, FinishReason: finish}}, Usage: usage, Timings: timings})
+	c.sendChunk(chatChunk{Choices: []chatChoice{{Index: 0, Delta: delta, FinishReason: finish}}, Usage: usage, Timings: timings})
+}
+
+func (c *chatSink) sendChunk(chunk chatChunk) {
+	chunk.ID, chunk.Object, chunk.Created, chunk.Model, chunk.Options = c.id, "chat.completion.chunk", c.created, c.model, c.options
+	b, err := json.Marshal(chunk)
 	if err == nil {
 		c.put("data: %s\n\n", b)
 	}
+}
+
+func (c *chatSink) promptProgress(total int, live liveStats, elapsed time.Duration) {
+	// The engine counts newly evaluated positions. Chat clients count the
+	// entire prompt, including the prefix that was already in the cache.
+	cached := max(0, total-live.prefillTot)
+	c.sendChunk(chatChunk{Choices: []chatChoice{}, Progress: &promptProgress{
+		Total: total, Cache: cached, Processed: min(total, cached+max(0, live.prefillDone)),
+		TimeMS: float64(elapsed) / float64(time.Millisecond),
+	}})
 }
 
 // comment is the keepalive for a stream that has been silent for 10 s. An engine's timings chunks (at
@@ -463,7 +518,8 @@ func (c *chatSink) write(typ string, data []byte) {
 			Arguments string `json:"arguments"`
 		} `json:"item"`
 		Response struct {
-			Usage             responsesUsage `json:"usage"`
+			Headers           map[string]string `json:"headers"`
+			Usage             responsesUsage    `json:"usage"`
 			IncompleteDetails *struct {
 				Reason string `json:"reason"`
 			} `json:"incomplete_details"`
@@ -476,6 +532,15 @@ func (c *chatSink) write(typ string, data []byte) {
 	switch typ {
 	case "response.created":
 		c.chunk(map[string]any{"role": "assistant", "content": ""}, nil, nil, nil)
+	case "response.in_progress":
+		// the model named as serving (an auto shim's route, a shim's own model) is the chunks' model from here on
+		json.Unmarshal(data, &ev)
+		if m := ev.Response.Headers["openai-model"]; m != "" {
+			c.model = m
+		}
+		if o := ev.Response.Headers["x-mux-options"]; o != "" {
+			c.options = o
+		}
 	case "response.reasoning_text.delta":
 		json.Unmarshal(data, &ev)
 		c.chunk(map[string]any{"reasoning_content": ev.Delta}, nil, nil, nil)
@@ -502,7 +567,13 @@ func (c *chatSink) write(typ string, data []byte) {
 		finish := chatFinish(c.calls > 0, typ == "response.incomplete")
 		var tm *chatTimings
 		if st, u := c.stats, ev.Response.Usage; st != nil {
-			tm = finalTimings(u.InputTokens, u.InputTokens-st.Prefill.Total, u.OutputTokens, st.Prefill.TPS, st.Decode.TPS, st.IdlePct)
+			if u.InputTokens != nil && u.OutputTokens != nil {
+				cached := 0
+				if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens != nil {
+					cached = *u.InputTokensDetails.CachedTokens
+				}
+				tm = finalTimings(*u.InputTokens, cached, *u.OutputTokens, st.Prefill.TPS, st.Decode.TPS, st.IdlePct)
+			}
 		}
 		c.chunk(map[string]any{}, &finish, ev.Response.Usage.chat(), tm)
 		c.end()
@@ -561,7 +632,7 @@ func chatCompletionObj(rb *respBuilder, usage map[string]any, incomplete bool) m
 	b, _ := json.Marshal(usage)
 	json.Unmarshal(b, &u)
 	obj := map[string]any{
-		"id": newID("chatcmpl-"), "object": "chat.completion", "created": rb.created, "model": rb.model,
+		"id": newID("chatcmpl-"), "object": "chat.completion", "created": rb.created, "model": rb.answeredBy(),
 		"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": chatFinish(len(calls) > 0, incomplete)}},
 		"usage":   u.chat(),
 	}

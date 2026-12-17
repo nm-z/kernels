@@ -53,6 +53,10 @@ type Config struct {
 
 var defaultEfforts = []string{"none", "low", "medium", "high", "xhigh"}
 
+// shimEfforts are the efforts a shim takes when its file names none: every effort a client sends
+// (Codex sends minimal and max). A shim runs its provider's strongest options whatever the effort.
+var shimEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
 // hostFile is mux.yaml as written.
 type hostFile struct {
 	Listen      string    `yaml:"listen"`
@@ -228,8 +232,11 @@ func ParseService(name, dir string, b []byte) (*ServiceConfig, error) {
 	if (s.Kind == KindEngine || s.Kind == KindShim) && s.Ctx < 1 {
 		return nil, fmt.Errorf("ctx: required for an engine or shim (the context window broadcast to clients)")
 	}
-	if (s.Kind == KindEngine || s.Kind == KindShim) && len(s.Efforts) == 0 {
+	if s.Kind == KindEngine && len(s.Efforts) == 0 {
 		s.Efforts = append([]string(nil), defaultEfforts...)
+	}
+	if s.Kind == KindShim && len(s.Efforts) == 0 {
+		s.Efforts = append([]string(nil), shimEfforts...)
 	}
 	switch s.Restart {
 	case "":
@@ -336,6 +343,33 @@ func ReadListen(path string) (string, error) {
 		raw.Listen = "127.0.0.1:18100"
 	}
 	return raw.Listen, nil
+}
+
+// ReadFleet reads only `fleet:` of a host file: the ssh names of every machine running a mux (this one among them),
+// which `mux ps` lists together. None means this machine alone.
+func ReadFleet(path string) ([]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Fleet []string `yaml:"fleet"`
+	}
+	if err := yaml.Unmarshal(b, &raw); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range raw.Fleet {
+		if h = strings.TrimSpace(h); h == "" || strings.HasPrefix(h, "-") || strings.ContainsAny(h, " \t\n") {
+			return nil, fmt.Errorf("%s: fleet: %q is not a host name", path, h)
+		}
+		if !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out, nil
 }
 
 // Label is the name web chat shows for the service: display, else the service name.

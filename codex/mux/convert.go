@@ -63,15 +63,39 @@ type toolInfo struct {
 
 // prepared is a request translated to what the template and the run need.
 type prepared struct {
-	model    string
-	stream   bool
-	effort   string
-	messages []chatMsg // system first (all system and developer text folded into it)
-	tools    []any
-	toolInfo map[string]*toolInfo
-	images   []imageData
-	compact  bool // the input ended in compaction_trigger: the answer is a summary of the conversation
-	chat     bool // the request came in as /v1/chat/completions: the answer goes out as chat completion chunks
+	model          string
+	stream         bool
+	effort         string
+	want           string            // a shim run: the model of the provider the request asked for (SERVICE/MODEL)
+	metadata       map[string]string // the request's client_metadata (its string entries): a shim run's metadata
+	messages       []chatMsg         // system first (all system and developer text folded into it)
+	tools          []any
+	toolInfo       map[string]*toolInfo
+	images         []imageData
+	compact        bool   // the input ended in compaction_trigger: the answer is a summary of the conversation
+	chat           bool   // the request came in as /v1/chat/completions: the answer goes out as chat completion chunks
+	returnProgress bool   // request empty-choice prompt progress chunks on an engine chat stream
+	sessionID      string // stable conversation key when the client supplies one
+}
+
+// Both HTTP formats carry client_metadata. Keep string values only, including
+// mux_reroute on a repeated Codex request.
+func clientMetadata(raw json.RawMessage) map[string]string {
+	var entries map[string]json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var metadata map[string]string
+	for k, v := range entries {
+		var value string
+		if !isNull(v) && json.Unmarshal(v, &value) == nil {
+			if metadata == nil {
+				metadata = make(map[string]string)
+			}
+			metadata[k] = value
+		}
+	}
+	return metadata
 }
 
 // chatFn / chatTool are the OpenAI chat tool shape, with a stable field order (it is part of the prompt).
@@ -149,6 +173,8 @@ func prepare(body []byte, sc *ServiceConfig) (*prepared, *apiError) {
 			}
 		}
 	}
+
+	p.metadata = clientMetadata(top["client_metadata"])
 
 	cb := &chatBuilder{vision: sc.Vision, tools: p.toolInfo}
 	var instr string

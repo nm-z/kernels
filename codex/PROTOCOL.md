@@ -42,7 +42,7 @@ kind: engine                       # engine | shim | embed | job
 display: Qwen3.8-27B               # optional: the name web chat shows (see the llama.cpp face)
 gguf: /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf   # engine: tokenizer + chat template
 ctx: 262144                        # engine, shim: context window broadcast to clients
-efforts: [none, low, medium, high, xhigh]
+efforts: [none, low, medium, high, xhigh]   # engine default; a shim takes every effort a client sends
 vision: false
 device: sentry 4x Radeon Pro V340 (gfx900)
 command: [/usr/bin/julia, -t, "24", qwen3.8-27b.jl, --model, /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf]
@@ -100,25 +100,48 @@ Refused: unknown service, wrong peer, `positions < ctx`.
 
 | shim → mux | fields | when |
 |---|---|---|
-| `register` | `slots`, `vision`, `auto` (true for a route that picks among providers) | first |
-| `route` | `id`, `trying` (the route(s) being attempted now, e.g. `["vertex/gemini-3-pro"]`), `failed` (ones given up on) | an auto shim: every time its choice changes |
+| `register` | `slots`, `vision`, `auto` (true for a route that picks among providers), optional provider `remaining`, `reset_time`, `tokens_served_today` | first |
+| `route` | `id`, `trying` (the route(s) being attempted now, e.g. `["vertex/gemini-3-pro"]`), `failed` (ones given up on), optional `why` (one short reason a failed route, in order), optional `of` (the most attempts the shim makes for one request) | an auto shim: every time its choice changes |
+| `model` | `id`, `model` (the model answering this run as its provider names it; an auto shim sends `ROUTE/MODEL`), optional `options` (what that model answers with: its reasoning level, its mode) | when the shim knows it, and again if it changes |
 | `ttft` | `id`, `ms` | when the first token of output arrives |
 | `delta` | `id`, `channel` (`reasoning` or `content`), `text` | as it streams |
 | `tool_call` | `id`, `call_id`, `name`, `arguments` (JSON text) | each call |
-| `done` | `id`, `input_tokens`, `output_tokens` (the provider's, when it reports them) | last |
+| `capacity` | `remaining`, `reset_time`, `tokens_served_today` (provider-reported; each unavailable value is an empty string) | after registration and whenever provider facts change |
+| `models` | `models` (every model the provider offers this account, as the provider names each; read from the provider, never written by hand) | after registration and whenever the list read changes |
+| `done` | `id`, `input_tokens`, `output_tokens`, `total_tokens` (integer counts when reported by the provider) | last |
 | `error` | `id`, `message` | |
 
-mux → shim: `run` with `id`, `messages` (chat form, system first), `tools`, `effort`, `images`.
+Each `capacity` message replaces the shim's complete snapshot; include all three fields and use an
+empty string when a provider does not expose one. Mux preserves these values without estimating or
+aggregating them. It clears a shim's cached capacity when that shim disconnects or stops. A shim
+sends no periodic keep-alive for capacity.
+
+mux → shim: `run` with `id`, `messages` (chat form, system first), `tools`, `effort`, `images`, `model`
+(the one of the shim's `models` a request for `SERVICE/MODEL` named; null when the request named
+the service alone), `metadata` (the string entries of the request's `client_metadata`, `{}` when it
+has none; Codex's `/reroute` sends the request again with `mux_reroute`, the `PROVIDER/MODEL` route
+the user moved it off, which an auto shim reports to its router as a failed attempt).
+
+The optional `session_id` on a shim run identifies a client conversation.
+For Chat Completions and Responses, mux uses the first nonblank value from
+`X-LLM-Mux-Provider-Session`, `client_metadata.thread_id` and
+`client_metadata.session_id`. It also accepts the router's session headers
+as fallbacks in this order, `X-Session-Id`, `Session_ID`, `Session-Id`,
+`X-LLM-Mux-Session-Id`, `X-LLM-Mux-Conversation-Id`. Without one it omits
+the field. A shim can
+scope saved conversation state by provider and session. The client supplies
+this key, so it carries no authorization. Use the distinct run `id` for
+streaming and cancellation, including for simultaneous runs in one session.
 
 ### embed: an embedding server
 
 | embed → mux | fields |
 |---|---|
-| `register` | `dims`, `max_batch`, `device` |
+| `register` | `dims`, `max_batch`, `device`, `slots` (runs at once, default 1: a service that orders its own work, such as single texts ahead of batches, takes several) |
 | `vectors` | `id`, `vectors` (one per input, in order) |
 | `error` | `id`, `message` |
 
-mux → embed: `run` with `id`, `texts`.
+mux → embed: `run` with `id`, `texts`. Runs past the first may arrive before it ends (up to `slots`); answer each by its `id`.
 
 ### job: finite work (training, embedding a large set, a backfill)
 
@@ -128,6 +151,16 @@ mux → embed: `run` with `id`, `texts`.
 | `progress` | `pct` (0–100), `detail` (what it is on) | at least every 10 s and on every change of `pct` |
 | `finished` | `ok`, `message` | last; the process then exits (the service becomes `done`) |
 
+### any service: events
+
+| service → mux | fields | when |
+|---|---|---|
+| `event` | `event` (its name), `data` (any JSON) | a change observers should see (a die paused for heat, clocks raised) |
+
+mux records it and streams it as `service.event` (`service`, `event`, `data`) on `GET /v1/events` and `mux events`:
+something waiting on a service subscribes to these (and to `service.state`, which says when it is up) instead of
+reading its log.
+
 ## Clients ↔ mux (HTTP)
 
 | request | answer |
@@ -135,8 +168,10 @@ mux → embed: `run` with `id`, `texts`.
 | `POST /v1/responses` | the OpenAI Responses API, streamed (SSE); engine and shim services |
 | `POST /v1/chat/completions`, `GET /props` | the llama.cpp-compatible face for web chat, below |
 | `POST /v1/embeddings` | the OpenAI embeddings API; embed services |
-| `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","vision","state"}]}` |
-| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason` |
+| `GET /health?model=NAME` | 200 when NAME accepts requests, 503 when disconnected or stopping, 404 for unknown models. Without a model, all enabled embedding services must be ready. A server with no embedding services reports liveness. |
+| `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","vision","state"}]}` |
+| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models` |
+| `GET /v1/capacity` | each shim's `source, state, remaining, reset_time, tokens_served_today`; absent provider facts are empty strings |
 | `POST /v1/services/NAME/up`, `.../down` | change the desired state (rewrites mux.yaml) |
 | `GET /v1/events?since=TS` | SSE: the recorded events since `TS`, then live ones (state changes, runs, stats, routes, job progress) |
 
@@ -157,7 +192,7 @@ data: {"type":"response.ai_mux.stats","phase":"prefill"|"decode","prefill":{"don
 ```
 
 for engines, at least every 500 ms while running (live values, idle % of the run so far) and once with the final measured values; for
-shims, `{"type":"response.ai_mux.stats","phase":"route"|"output","route":{"trying":[…],"failed":[…]},"ttft_ms":N,"ctx":N}`
+shims, `{"type":"response.ai_mux.stats","phase":"route"|"output","route":{"trying":[…],"failed":[…],"of":N},"ttft_ms":N,"ctx":N}`
 on every route change and once at the first token.
 
 `response.ai_mux.stats` is the one wire name that keeps its old spelling (`ai_mux`), for client compatibility (Codex reads it); mux's
@@ -217,3 +252,14 @@ are 0; during generation `prompt_n` is the prompt, `prompt_per_second` the prefi
 tokens, `cache_n` those the engine already had, `predicted_n` the tokens made, both speeds, `idle_pct`) with `prompt_ms` and `predicted_ms`
 derived from them, next to `usage`; a `stream:false` answer has the same `timings` next to `usage`. A shim has no such numbers, so its
 stream has no `timings`; after 10 s without a chunk it gets an empty-delta chunk instead of an SSE comment.
+
+On an engine chat stream, `"return_progress":true` also requests chunks
+with `"choices":[]` and a `prompt_progress` object. `total` counts the full
+prompt, `cache` the reused prefix, `processed` the prefix plus positions run,
+and `time_ms` the elapsed milliseconds since dispatch. These updates come
+from engine prefill reports at least 500 ms apart. A short prompt may have
+just one update. Final usage contains the completed counts.
+
+Engine Responses usage reports the mux-measured input and generated counts, their sum as `total_tokens`, prefix reuse as
+`input_tokens_details.cached_tokens` (`prompt_tokens - prefill.total`), and the mux-measured reasoning count. Shim usage includes only
+the integer counts its `done` message reports; absent counts and token-detail objects are omitted rather than sent as empty strings.

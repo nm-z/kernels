@@ -107,17 +107,11 @@ func (s *Server) finishEngine(w http.ResponseWriter, pr *prepared, rb *respBuild
 		}
 	}
 	d := res.done
-	gen := 0
-	if d.Generated != nil {
-		gen = *d.Generated
-	}
 	prompt := res.promptTokens
-	if d.Prompt != nil && *d.Prompt > 0 {
-		prompt = *d.Prompt
-	}
-	cached := 0
-	if res.live.prefillTot > 0 && prompt > res.live.prefillTot {
-		cached = prompt - res.live.prefillTot
+	gen := res.live.tokens
+	cached := prompt - res.live.prefillTot
+	if cached < 0 {
+		cached = 0
 	}
 	usage := map[string]any{
 		"input_tokens": prompt, "output_tokens": gen, "total_tokens": prompt + gen,
@@ -238,6 +232,9 @@ func (s *Server) execute(ctx context.Context, svc *Service, conn *svcConn, q *ex
 	s.hub.Publish("run.start", start)
 
 	live := liveStats{phase: "prefill", prefillTot: np, ctx: svc.cfg.Ctx}
+	submitted := time.Now()
+	var lastProgress time.Time
+	chat, _ := rb.sink.(*chatSink)
 	rb.stats(&live)
 	lastStats := time.Now()
 	dirty := false
@@ -284,6 +281,13 @@ func (s *Server) execute(ctx context.Context, svc *Service, conn *svcConn, q *ex
 					}
 					if m.Total != nil {
 						live.prefillTot = *m.Total
+					}
+					if q.pr.returnProgress && chat != nil && !cancelSent && live.phase == "prefill" &&
+						m.Done != nil && m.Total != nil && *m.Done >= 0 && *m.Done <= *m.Total && *m.Total <= np &&
+						time.Since(lastProgress) >= 500*time.Millisecond {
+						now := time.Now()
+						chat.promptProgress(np, live, now.Sub(submitted))
+						lastProgress = now
 					}
 					dirty = true
 					s.hub.Publish("run.prefill", map[string]any{"service": svc.name, "run": string(id), "done": live.prefillDone, "total": live.prefillTot})
@@ -340,7 +344,11 @@ func (s *Server) execute(ctx context.Context, svc *Service, conn *svcConn, q *ex
 						}
 						return res
 					}
-					last = &LastRun{PrefillTPS: m.PrefillTPS, DecodeTPS: m.DecodeTPS, IdlePct: m.IdlePct, At: time.Now()}
+					last = &LastRun{
+						PrefillTPS: m.PrefillTPS, DecodeTPS: m.DecodeTPS, IdlePct: m.IdlePct, At: time.Now(),
+						InputTokens: providerTokenValue(m.Prompt), OutputTokens: providerTokenValue(m.Generated),
+						TotalTokens: np + live.tokens,
+					}
 					if cancelSent {
 						res.cancelled = true
 						end("cancelled", "", m)

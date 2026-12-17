@@ -38,13 +38,17 @@ type msg struct {
 	Kind      string `json:"kind"`
 	Positions int    `json:"positions"` // engine
 	MaxNew    int    `json:"max_new"`   // engine
-	Slots     int    `json:"slots"`     // engine, shim
+	Slots     int    `json:"slots"`     // engine, shim, embed
 	Vision    bool   `json:"vision"`    // engine, shim
 	Auto      bool   `json:"auto"`      // shim
 	Dims      int    `json:"dims"`      // embed
 	MaxBatch  int    `json:"max_batch"` // embed
 	Device    string `json:"device"`    // embed
 	Title     string `json:"title"`     // job
+
+	// event (any service)
+	Event string          `json:"event"`
+	Data  json.RawMessage `json:"data"`
 
 	// run lines
 	ID         runID    `json:"id"`
@@ -62,16 +66,25 @@ type msg struct {
 	Tokens     int      `json:"tokens"` // engine image reply
 
 	// shim
-	Trying       []string        `json:"trying"`
-	Failed       []string        `json:"failed"`
-	MS           *float64        `json:"ms"`
-	Channel      string          `json:"channel"`
-	Text         string          `json:"text"`
-	CallID       string          `json:"call_id"`
-	Name         string          `json:"name"`
-	Arguments    json.RawMessage `json:"arguments"`
-	InputTokens  *int            `json:"input_tokens"`
-	OutputTokens *int            `json:"output_tokens"`
+	Trying            []string        `json:"trying"`
+	Failed            []string        `json:"failed"`
+	Why               []string        `json:"why"`     // one reason a failed route, in order
+	Model             string          `json:"model"`   // the model answering this run, as its provider names it
+	Options           string          `json:"options"` // the options that model answers with (its reasoning level, its mode)
+	Of                int             `json:"of"`      // route: the most attempts the shim makes for one request
+	Models            []string        `json:"models"`  // every model the shim's provider offers this account
+	MS                *float64        `json:"ms"`
+	Channel           string          `json:"channel"`
+	Text              string          `json:"text"`
+	CallID            string          `json:"call_id"`
+	Name              string          `json:"name"`
+	Arguments         json.RawMessage `json:"arguments"`
+	InputTokens       *int            `json:"input_tokens"`
+	OutputTokens      *int            `json:"output_tokens"`
+	TotalTokens       *int            `json:"total_tokens"`
+	Remaining         any             `json:"remaining"`
+	ResetTime         any             `json:"reset_time"`
+	TokensServedToday any             `json:"tokens_served_today"`
 
 	// embed
 	Vectors [][]float32 `json:"vectors"`
@@ -120,13 +133,14 @@ type svcConn struct {
 
 	positions int // engine
 	maxNew    int // engine
-	slots     int // engine, shim; embed 1
+	slots     int // engine, shim, embed (embed default 1)
 	vision    bool
 	auto      bool   // shim
 	dims      int    // embed
 	maxBatch  int    // embed
 	device    string // embed
 	title     string // job
+	capacity  CapacityFacts
 
 	sem      chan struct{} // one token per request running at once
 	dead     chan struct{}
@@ -144,11 +158,14 @@ func newSvcConn(svc *Service, nc net.Conn, reg *msg) *svcConn {
 	c := &svcConn{
 		svc: svc, nc: nc, kind: svc.kind, positions: reg.Positions, maxNew: reg.MaxNew, slots: reg.Slots, vision: reg.Vision,
 		auto: reg.Auto, dims: reg.Dims, maxBatch: reg.MaxBatch, device: reg.Device, title: reg.Title,
-		dead: make(chan struct{}), runs: map[runID]*run{}, imgWait: map[string]chan int{},
+		capacity: capacityFactsFromMessage(reg),
+		dead:     make(chan struct{}), runs: map[runID]*run{}, imgWait: map[string]chan int{},
 	}
 	switch c.kind {
 	case KindEmbed:
-		c.slots = 1 // the protocol has no slots for an embed service: one batch at a time
+		if c.slots < 1 {
+			c.slots = 1 // a service that registers no slots gets one batch at a time
+		}
 		if c.maxBatch < 1 {
 			c.maxBatch = 64
 		}
@@ -238,7 +255,7 @@ func (c *svcConn) readLoop(br *bufio.Reader) error {
 
 func (c *svcConn) dispatch(m *msg) {
 	switch m.Op {
-	case "prefill", "tokens", "stats", "done", "error", "route", "ttft", "delta", "tool_call", "vectors":
+	case "prefill", "tokens", "stats", "done", "error", "route", "model", "ttft", "delta", "tool_call", "vectors":
 		c.mu.Lock()
 		r := c.runs[m.ID]
 		c.mu.Unlock()
@@ -262,6 +279,18 @@ func (c *svcConn) dispatch(m *msg) {
 	case "finished":
 		if c.kind == KindJob {
 			c.svc.jobFinished(c, m)
+		}
+	case "models":
+		if c.kind == KindShim {
+			c.svc.reportModels(m.Models)
+		}
+	case "capacity":
+		if c.kind == KindShim {
+			c.svc.reportCapacity(c, m)
+		}
+	case "event": // any service: something it wants observers to see (recorded and streamed as service.event)
+		if m.Event != "" {
+			c.svc.s.hub.Publish("service.event", map[string]any{"service": c.svc.name, "event": m.Event, "data": m.Data})
 		}
 	}
 	// other ops (a second register, anything newer) are ignored

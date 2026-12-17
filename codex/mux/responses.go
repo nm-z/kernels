@@ -28,7 +28,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, badRequest("invalid_json", "", "the body is not a JSON object"))
 		return
 	}
-	svc := s.svcs[probe.Model]
+	svc, want := s.svcs[probe.Model], ""
+	if svc == nil {
+		svc, want = s.resolveRoute(probe.Model)
+	}
 	if svc == nil || svc.kind == KindJob {
 		writeAPIError(w, s.modelNotFound(probe.Model))
 		return
@@ -42,6 +45,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, aerr)
 		return
 	}
+	pr.want = want
 	s.dispatch(w, r, svc, pr)
 }
 
@@ -55,6 +59,18 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, svc *Service, 
 		return
 	}
 	if svc.kind == KindShim {
+		// Explicit provider sessions take precedence. A Codex thread identifies
+		// the conversation even when several threads share a client session.
+		for _, value := range []string{
+			r.Header.Get("X-LLM-Mux-Provider-Session"), pr.metadata["thread_id"], pr.metadata["session_id"],
+			r.Header.Get("X-Session-Id"), r.Header.Get("Session_ID"), r.Header.Get("Session-Id"),
+			r.Header.Get("X-LLM-Mux-Session-Id"), r.Header.Get("X-LLM-Mux-Conversation-Id"),
+		} {
+			if id := strings.TrimSpace(value); id != "" && !strings.ContainsAny(id, "\r\n\x00") {
+				pr.sessionID = id
+				break
+			}
+		}
 		s.respondShim(w, r, svc, conn, pr)
 		return
 	}
@@ -117,7 +133,7 @@ func completeResponse(w http.ResponseWriter, pr *prepared, rb *respBuilder, usag
 		return
 	}
 	status := "completed"
-	ex := map[string]any{"usage": usage}
+	ex := map[string]any{"usage": usageOrNull(usage)}
 	if incomplete {
 		status = "incomplete"
 		ex["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
@@ -126,4 +142,13 @@ func completeResponse(w http.ResponseWriter, pr *prepared, rb *respBuilder, usag
 		ex[k] = v
 	}
 	writeJSON(w, http.StatusOK, rb.responseObj(status, ex))
+}
+
+// usageOrNull is the usage object of a Responses reply: the provider's token counts when it
+// reported any, else null. Codex reads `usage` as numbers, so an empty object breaks the stream.
+func usageOrNull(usage map[string]any) any {
+	if len(usage) == 0 {
+		return nil
+	}
+	return usage
 }

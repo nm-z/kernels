@@ -52,6 +52,7 @@ sync() = KernelAbstractions.synchronize(BE)
 
 # ---- device primitives; a BF16 is a Float32's upper half ----
 @inline ld(p::LP{T}, i) where {T} = unsafe_load(p, i + 1, Val(sizeof(T)))   # (natural alignment)
+@eval @inline ldn(p::LP{T}, i) where {T} = $(CUDAON ? :(CUDA.unsafe_cached_load(p, i + 1, Val(sizeof(T)))) : :(unsafe_load(p, i + 1, Val(sizeof(T)))))   # (a table only read: cached)
 @inline st!(p::LP{T}, v, i) where {T} = unsafe_store!(p, v, i + 1, Val(sizeof(T)))
 @inline bfr(x::Float32) = (u = reinterpret(UInt32, x); reinterpret(Float32, (u + 0x00007fff + ((u >> 16) & 0x1)) & 0xffff0000))
 @inline rdv(p::LP{UInt8}, dt::Int32, i::Int64) = dt == Int32(1) ? reinterpret(Float32, UInt32(ld(reinterpret(LP{UInt16}, p), i)) << 16) : ld(reinterpret(LP{Float32}, p), i)
@@ -65,10 +66,11 @@ const SCOPE = CUDAON ? "syncscope(\"device\") " : "syncscope(\"agent\") "
 @eval @inline tick() = $(CUDAON ? :(Int64(CUDA.clock(UInt64))) : :(ccall("llvm.readcyclecounter", llvmcall, Int64, ())))   # (the SM clock: cycles)
 @eval @inline atomst!(p::LP{UInt32}, v::UInt32) = Base.llvmcall($("%p = inttoptr i64 %0 to ptr addrspace(1)\nstore atomic i32 %1, ptr addrspace(1) %p $(SCOPE)seq_cst, align 4\nret void"), Cvoid, Tuple{Int64,UInt32}, Core.Intrinsics.bitcast(Int64, p), v)
 @inline fence() = Base.llvmcall("fence seq_cst\nret void", Cvoid, Tuple{})
-@inline bar() = KI.barrier()
+@eval @inline bar() = $(CUDAON ? :(CUDA.sync_threads()) : :(KI.barrier()))   # (bar.sync alone orders shared memory within the block; KI.barrier adds a MEMBAR.CTA)
 
 # ---- the graph: nodes (a method each), edges (what flows between them), mats and vecs ----
-const EMB, NORM, GEMM, CONV, ROPE, ATTN, RESID, LSE, DLOG, NORMB, SILUB, ATTBKV, ATTBQ, ROTNB, CONVB1, CONVB2, CONVW, NORMW, EMBB, NRM, STEP, STEPV, NRMS, STAGE, MOMU = Int32.(1:25)
+const EMB, NORM, GEMM, CONV, ROPE, ATTN, RESID, LSE, DLOG, NORMB, SILUB, ATTBKV, ATTBQ, ROTNB, CONVB1, CONVB2, CONVW, NORMW, EMBB, NRM, STEP, STEPV, NRMS, STAGE, MOMU, SAMPLE = Int32.(1:26)
+const STEMP, STOPK, STOPP = 0.7f0, 20, 0.95f0              # the model's own sampling (its GGUF)
 const NG = 16                                              # the attention gate's rows
 const NQKV = NE + 2NKV * HD + NG                           # q | k | v | gate
 const ALL, LOSS, WT = Int32(1), Int32(2), Int32(3)        # rows: all positions, loss positions, a weight's shape
@@ -172,6 +174,7 @@ function recipe(; lr = 0.002, lrv = 0.0002, lre = 0.002)
     rsh = edge!(G, :rsh, 1, F32; rows = LOSS); xh = edge!(G, :xh, NE, F32; rows = LOSS); node!(G, NORM, NL, LOGITS; rows = LOSS, in = (x, 0, 0, 0), out = (rsh, xh), wv = onv, D = NE, K = NE)
     lg = edge!(G, :lg, NV, F32; rows = LOSS); lpart = edge!(G, :lpart, 2 * cld(NV, 16), F32; rows = LOSS)
     node!(G, GEMM, NL, LOGITS; rows = LOSS, in = (xh, 0, 0, 0), out = (lg, lpart), m = me, nm = 1, fl = A_ROW | B_MAT, K = NE, no = NV, epi = EP_LSE)
+    tk = edge!(G, :tk, 1, F32; rows = LOSS); node!(G, SAMPLE, NL, LOGITS; rows = LOSS, in = (lg, 0, 0, 0), out = (tk, 0))   # the next token of each loss row (a request that samples on the device)
     lsev = edge!(G, :lse, 2, F32; rows = LOSS); node!(G, LSE, NL, LOSSW; rows = LOSS, in = (lpart, lg, 0, 0), out = (lsev, 0))
     # the adjoint: dlg, dxn = dlg E, dE = dlg' xn
     dlg = edge!(G, :dlg, NV, F32; rows = LOSS); node!(G, DLOG, NL, GRAD; rows = LOSS, in = (lg, lsev, 0, 0), out = (dlg, 0))
@@ -256,6 +259,7 @@ struct RQ
     node::LP{Int32}; nodef::LP{Float32}; edge::LP{Int32}; mat::LP{Int64}; vec::LP{Int64}; rope::LP{Float32}
     plan::LP{Int64}; cnt::LP{UInt32}; cntH::LP{UInt32}; q::LP{UInt32}
     aV::LP{UInt8}; nV::Int64; aH::LP{UInt8}; nH::Int64; slots::LP{UInt8}; slotsz::Int64; dbg::Int32; reuse::Int32; nflag::Int64
+    samp::Int32; seed::UInt32; step::Int32; rowsn::LP{Int32}; ring::LP{Int32}   # device sampling: 1 greedy, 2 the model's own; the next step's rows; the tokens out (host memory)
 end
 # the plan: a header; per edge; per node; per segment; the holes
 const PHN, PL_LOC, PL_OFF, PL_MOD, PL_LAST, PL_CA, PL_CB, PL_SZ = 16, 0, 1, 2, 3, 4, 5, 6
@@ -263,27 +267,27 @@ const SMW = 11520   # a block's shared memory, in words
 const TILEA = 256 * 32   # a tile's accumulators (smem: a 132 stride a slice row; line tables from 8448)
 const NP_F0, NP_NT, NP_NC, NP_RT, NP_CT, NP_T0, NP_ON, NP_FL, NP_WAR = 0, 1, 2, 3, 4, 5, 6, 7, 8   # (WAR: the last reader of reused memory)
 const PH_NT, PH_NFLAG, PH_STAT, PH_ORDER, PH_S0, PH_S1, PH_SECT, PH_T0S, PH_T1S, PH_VUSE, PH_HUSE, PH_SLOT = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
-const NSEG, NHOLE = 64, 512
-@inline nd(R::RQ, n, f) = ld(R.node, Int64(n - 1) * NF + f)
-@inline ndf(R::RQ, n, i) = ld(R.nodef, Int64(n - 1) * 4 + i)
-@inline ed(R::RQ, e, f) = ld(R.edge, Int64(e - 1) * EF + f)
-@inline mt(R::RQ, m, f) = ld(R.mat, Int64(m - 1) * MF + f)
-@inline vp(R::RQ, v) = lp(Float32, ld(R.vec, Int64(v - 1) * VF)); @inline vmo(R::RQ, v) = lp(Float32, ld(R.vec, Int64(v - 1) * VF + 2))
-@inline rw(R::RQ, r, f) = ld(R.rows, Int64(r) * 4 + f)
+const NSEG, NHOLE, BURST = 64, 512, 64
+@inline nd(R::RQ, n, f) = ldn(R.node, Int64(n - 1) * NF + f)
+@inline ndf(R::RQ, n, i) = ldn(R.nodef, Int64(n - 1) * 4 + i)
+@inline ed(R::RQ, e, f) = ldn(R.edge, Int64(e - 1) * EF + f)
+@inline mt(R::RQ, m, f) = ldn(R.mat, Int64(m - 1) * MF + f)
+@inline vp(R::RQ, v) = lp(Float32, ldn(R.vec, Int64(v - 1) * VF)); @inline vmo(R::RQ, v) = lp(Float32, ldn(R.vec, Int64(v - 1) * VF + 2))
+@inline rw(R::RQ, r, f) = ldn(R.rows, Int64(r) * 4 + f)
 @inline pl(R::RQ, i) = ld(R.plan, Int64(i)); @inline pl!(R::RQ, i, v) = st!(R.plan, Int64(v), Int64(i))
 @inline PE(R::RQ, e, f) = PHN + 8 * (Int64(e) - 1) + f; @inline PN(R::RQ, n, f) = PHN + 8 * Int64(R.ne) + 9 * (Int64(n) - 1) + f
 @inline PS(R::RQ, s, f) = PHN + 8 * Int64(R.ne) + 9 * Int64(R.nn) + 2 * Int64(s) + f; @inline PO(R::RQ, h, f) = PS(R, NSEG, 0) + 4 * Int64(h) + f
-@inline ple(R::RQ, e, f) = pl(R, PE(R, e, f)); @inline pln(R::RQ, n, f) = pl(R, PN(R, n, f)); @inline pls(R::RQ, s, f) = pl(R, PS(R, s, f))
+@inline ple(R::RQ, e, f) = ldn(R.plan, PE(R, e, f)); @inline pln(R::RQ, n, f) = ldn(R.plan, PN(R, n, f)); @inline pls(R::RQ, s, f) = ldn(R.plan, PS(R, s, f))   # (derive! uses pl, pl!)
 @inline ebytes(R::RQ, e) = Int64(ed(R, e, E_W)) * (ed(R, e, E_DT) == BF ? 2 : 4)
 @inline ebase(R::RQ, e) = (ple(R, e, PL_LOC) == 1 ? R.aV : R.aH) + ple(R, e, PL_OFF)
 @inline caddr(R::RQ, e, s, pos) = lp(UInt8, pls(R, s, 0)) + ple(R, e, PL_CA) * pls(R, s, 1) + ple(R, e, PL_CB) + (Int64(pos) & ple(R, e, PL_MOD)) * ebytes(R, e)
 @inline function eaddr(R::RQ, e, r)                        # row r (a request row) of edge e
     ed(R, e, E_CACHE) != 0 && return caddr(R, e, rw(R, r, 0), rw(R, r, 1))
-    i = ed(R, e, E_ROWS) == LOSS ? ld(R.linv, r) : r
+    i = ed(R, e, E_ROWS) == LOSS ? ldn(R.linv, r) : r
     ebase(R, e) + (Int64(i) & ple(R, e, PL_MOD)) * ebytes(R, e)
 end
 @inline waddr(R::RQ, e, m) = ebase(R, e) + Int64(m) * ebytes(R, e)   # row m of a weight-shaped edge
-@inline rowof(R::RQ, kind, i) = kind == LOSS ? ld(R.lrows, i) : Int32(i)   # a node's i-th row as a request row
+@inline rowof(R::RQ, kind, i) = kind == LOSS ? ldn(R.lrows, i) : Int32(i)   # a node's i-th row as a request row
 @inline function nin(R::RQ, n, i)                        # the i-th edge node n reads (0..7), 0 for none
     i < 4 && return nd(R, n, N_I1 + i)
     i == 4 && return nd(R, n, N_RS)
@@ -304,9 +308,9 @@ end
 end
 @inline function pow2ge(x::Int64); p = Int64(1); while p < x; p <<= 1; end; p; end
 # the derivation (one thread); status 1: no room
-@inline function wantn(R::RQ, n)                            # node n is in the request: its level is wanted, and it is in the node range asked (bits 8..31 first, 32..55 last; 0: all)
+@inline function wantn(R::RQ, n)                            # node n is in the request: its level is wanted and it is in the range asked (bits 8..31 first, 32..55 last; 0: all)
     hi = (R.wanted >> 32) & 0xffffff
-    lvlmask(nd(R, n, N_LVL)) & R.wanted & 0xff != 0 && (hi == 0 || (((R.wanted >> 8) & 0xffffff) <= n && n <= hi))
+    lvlmask(nd(R, n, N_LVL)) & R.wanted & 0xff != 0 && (hi == 0 || (((R.wanted >> 8) & 0xffffff) <= n && n <= hi)) && (R.samp != 0 || nd(R, n, N_KIND) != SAMPLE)
 end
 @inline function derive!(R::RQ)
     P = R.P; nn = R.nn; ne = R.ne
@@ -321,14 +325,14 @@ end
     for e in 1:ne
         ed(R, e, E_CACHE) != 0 || continue; persist && pl!(R, PE(R, e, PL_LAST), typemax(Int32))
         reach = ed(R, e, E_REACH); bytes = ebytes(R, e)
-        reach > 0 || continue; ring = max(Int64(16), pow2ge(persist ? Int64(reach) + 64 : Int64(P)))   # (a transient request holds every position)
+        reach > 0 || continue; ring = max(Int64(16), pow2ge(persist ? Int64(reach) + BURST : Int64(P)))   # (a transient request holds every position)
         pl!(R, PE(R, e, PL_MOD), ring - 1); pl!(R, PE(R, e, PL_CA), 0); pl!(R, PE(R, e, PL_CB), cb); cb += ring * bytes
     end
     for e in 1:ne
         (ed(R, e, E_CACHE) != 0 && ed(R, e, E_REACH) == 0) || continue; pl!(R, PE(R, e, PL_CA), ca); pl!(R, PE(R, e, PL_CB), cb); ca += ebytes(R, e)
     end
     pl!(R, PH_SLOT, ca * 1000000 + cb)
-    vtop = Int64(0); htop = Int64(0); nh = 0
+    vtop = Int64(0); htop = Int64(0)
     for s in 0:R.NS-1                                      # transient segments: a pool slot
         slot = ld(R.segs, 2s); len = ld(R.segs, 2s + 1)
         if slot >= 0; pl!(R, PS(R, s, 0), Core.Intrinsics.bitcast(Int64, R.slots) + slot * R.slotsz); pl!(R, PS(R, s, 1), R.cap)
@@ -340,13 +344,13 @@ end
         k = nd(R, n, N_KIND); rk = nd(R, n, N_ROWS); on = wantn(R, n) && nd(R, n, N_CARD) == R.card
         nr = Int64(nrows(R, n)); att = k == ATTN || k == ATTBKV || k == ATTBQ; ct = 64; no = Int64(nd(R, n, N_NO)); nb = Int64(R.nblk)
         rows2 = max(Int64(8), pow2ge(cld(nr, 2 * nb)))     # two tasks a block
-        aq = Int64(16); ac = k == ATTN ? 162 : k == ATTBKV ? 160 : 226; ab = k == ATTBKV ? 4128 : 4096   # the tile's rows: smem bytes = ac a row + ab (Q, K, V, scores per method), while the heads' tiles still fill the blocks
+        aq = Int64(16); ac = k == ATTN ? 162 : k == ATTBKV ? 160 : 226; ab = k == ATTBKV ? 4128 : k == ATTN ? 4112 : 4096   # the tile's rows: smem words = ac a row + ab (Q, K, V, scores), while the heads' tiles still fill the blocks
         while att && R.dbg & 512 == 0 && 2aq <= 32 && 2aq * ac + ab <= SMW && cld(nr, 2aq) * (k == ATTBKV ? NKV : NH) >= 2nb; aq *= 2; end   # (rows a thread: 1 or 2)
-        rt = att ? Int(aq) : k in (NRM, STAGE, STEP, MOMU) ? Int(rows2) : rk == WT ? 64 : Int(min(rows2, Int64(64)))
+        rt = att ? Int(aq) : k == SAMPLE ? 1 : k in (NRM, STAGE, STEP, MOMU) ? Int(rows2) : rk == WT ? 64 : Int(min(rows2, Int64(64)))
         nc = att && k != ATTBKV ? Int64(NH) : k == ATTBKV ? Int64(NKV) : k == DLOG ? Int64(cld(NV, 4096)) : Int64(1)
         if k == GEMM                                       # the tile with the least time
-            best = typemax(Int64); nrp = max(Int64(8), pow2ge(nr)); nop = max(Int64(16), pow2ge(no))
-            for lr in 3:7, lc in 4:7
+            best = typemax(Int64); nrp = max(Int64(4), pow2ge(nr)); nop = max(Int64(16), pow2ge(no))
+            for lr in 2:7, lc in 4:7
                 r_ = 1 << lr; c_ = 1 << lc; (r_ * c_ <= TILEA && r_ <= nrp && c_ <= nop) || continue
                 sc = cld(((nr + r_ - 1) >> lr) * ((no + c_ - 1) >> lc), nb) * (4096 + 2 * r_ * c_)   # waves x a slice's cost
                 (sc < best || (sc == best && r_ > rt)) && (best = sc; rt = r_; ct = c_)
@@ -476,8 +480,7 @@ end
         d[2q] >= 0 && Base.Cartesian.@nexprs 8 e -> (sm[so + d[2q] + (e - 1) * st + 1] = v[e])
     end
 end
-const RAW0 = ((UInt64(0), UInt64(0), UInt64(0), UInt64(0)), (UInt64(0), UInt64(0), UInt64(0), UInt64(0)))
-@inline function kget(dt, d, k0)                             # a whole slice of the held lines into registers, raw (BF16: 2 words a group, Float32: 4)
+@inline function kget(dt, d, k0)                            # a whole slice of the held lines into registers, raw (BF16: 2 words a group, Float32: 4)
     eb = dt == BF ? Int64(2) : Int64(4)
     Base.Cartesian.@ntuple 2 q -> begin
         p = d[2q - 1]
@@ -487,9 +490,14 @@ const RAW0 = ((UInt64(0), UInt64(0), UInt64(0), UInt64(0)), (UInt64(0), UInt64(0
 end
 @inline function kput!(sm, so, dt, d, r, st)                  # the registers into the slice in smem
     Base.Cartesian.@nexprs 2 q -> begin
-        a = r[q][1]; b = r[q][2]; c = r[q][3]; e = r[q][4]
-        v = dt == BF ? (bfp(a, 0), bfp(a, 1), bfp(a, 2), bfp(a, 3), bfp(b, 0), bfp(b, 1), bfp(b, 2), bfp(b, 3)) : (f32p(a, 0), f32p(a, 1), f32p(b, 0), f32p(b, 1), f32p(c, 0), f32p(c, 1), f32p(e, 0), f32p(e, 1))
-        d[2q] >= 0 && Base.Cartesian.@nexprs 8 i -> (sm[so + d[2q] + (i - 1) * st + 1] = v[i])
+        a = r[q][1]; b = r[q][2]; c = r[q][3]; e = r[q][4]; o = so + d[2q] + 1
+        if d[2q] >= 0
+            if dt == BF
+                sm[o] = bfp(a, 0); sm[o + st] = bfp(a, 1); sm[o + 2st] = bfp(a, 2); sm[o + 3st] = bfp(a, 3); sm[o + 4st] = bfp(b, 0); sm[o + 5st] = bfp(b, 1); sm[o + 6st] = bfp(b, 2); sm[o + 7st] = bfp(b, 3)
+            else
+                sm[o] = f32p(a, 0); sm[o + st] = f32p(a, 1); sm[o + 2st] = f32p(b, 0); sm[o + 3st] = f32p(b, 1); sm[o + 4st] = f32p(c, 0); sm[o + 5st] = f32p(c, 1); sm[o + 6st] = f32p(e, 0); sm[o + 7st] = f32p(e, 1)
+            end
+        end
     end
 end
 @inline function ldtile!(R::RQ, sm, so, o::OPD, nrow, mmax, m0, k0, K, tid, sa)   # a transposed operand's slice: its lines are k's
@@ -505,23 +513,28 @@ end
     end
     Base.Cartesian.@nexprs 2 q -> (i_q < ng && Base.Cartesian.@nexprs 8 e -> (sm[so + l_q * sa + ((g_q + 8 * (l_q >> 3)) & (nrow - 1)) + e] = v_q[e]))
 end
-@inline function kloop(R::RQ, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, t8::Bool)
+@inline function kl(R, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, t8)
+    f = isk(oA) && isk(oB) && K % 32 == 0 ? (oB.dt == BF ? (oA.dt == BF ? 3 : 2) : 1) : 0
+    t8 ? kf(f, Val(true), R, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk) : kf(f, Val(false), R, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk)
+end
+@inline kf(f, v, args...) = f == 3 ? kloop(args..., v, Val(3)) : f == 2 ? kloop(args..., v, Val(2)) : f == 1 ? kloop(args..., v, Val(1)) : kloop(args..., v, Val(0))   # (compiled for the tile (8 x 4: 32 accumulators, else 16) and for whole slices of two kfast operands: 3 BF16 rows, 2 Float32 rows, 1 other)
+@inline function kloop(R::RQ, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, ::Val{T8}, ::Val{FAST}) where {T8,FAST}
     act = tid < ntm * ntn * ntk; tk = tid ÷ (ntm * ntn); rem = tid % (ntm * ntn); tm = rem ÷ ntn; tn = rem % ntn; sa = Int64(132); sb = Int64(4224); sbs = Int64(132)   # (constant strides)
     Base.Cartesian.@nexprs 32 i -> (c_i = 0.0f0)
-    k0 = Int64(0); ka = isk(oA); kb = isk(oB)
+    k0 = Int64(0); ka = isk(oA); kb = isk(oB); dtA = FAST == 2 ? F32 : FAST == 3 ? BF : oA.dt; dtB = FAST >= 2 ? BF : oB.dt
     g = (Int64(tid) & 3) << 3; ka && ltab!(R, sm, 0, oA, m0, nr, rt, true, tid); kb && ltab!(R, sm, sb, oB, n0, no, ct, true, tid)
     dA = ka ? kdesc(sm, 0, oA, Int64(rt), tid, sa) : (Int64(0), Int64(-1), Int64(0), Int64(-1)); dB = kb ? kdesc(sm, sb, oB, Int64(ct), tid, sbs) : (Int64(0), Int64(-1), Int64(0), Int64(-1))
     while k0 < K
         bar()
-        if ka && kb && k0 + 32 <= K                           # a whole slice of both operands: every load first, then every store (one memory round trip)
-            ra = kget(oA.dt, dA, k0); rb = kget(oB.dt, dB, k0); kput!(sm, 0, oA.dt, dA, ra, sa); kput!(sm, sb, oB.dt, dB, rb, sbs)
+        if FAST > 0 || (ka && kb && k0 + 32 <= K)            # a whole slice of both operands: every load first, then every store (one memory round trip)
+            ra = kget(dtA, dA, k0); rb = kget(dtB, dB, k0); kput!(sm, 0, dtA, dA, ra, sa); kput!(sm, sb, dtB, dB, rb, sbs)
         else
             if ka; kld!(sm, 0, oA.dt, dA, k0, K, g, sa) else ldtile!(R, sm, 0, oA, rt, nr, m0, k0, K, tid, sa) end; if kb; kld!(sm, sb, oB.dt, dB, k0, K, g, sbs) else ldtile!(R, sm, sb, oB, ct, no, n0, k0, K, tid, sbs) end
         end
         bar()
         if act                                              # a k: 8 (or 4) rows, 4 columns
             kend = Int32(32) + Int32(K < 0)                  # (opaque: the loop stays a loop)
-            if t8
+            if T8
                 kq = Int32(0)
                 while kq < kend
                     rk = Int64((kq >> 3) << 3); pa = (tm * 8 + rk) & (rt - 1); pb = (tn * 4 + rk) & (ct - 1)
@@ -580,8 +593,8 @@ end
         W = Int64(ed(R, e2, E_W)); tr = fl & B_TR != 0; oB = OPD(ebase(R, e2), ed(R, e2, E_DT), Int32(3), 0, 0, tr ? 1 : W, tr ? W : 1, 0, 0, 0)
     end
     t8 = rt * ct >= TILEA; tr = t8 ? 8 : 4; ntn = Int32(ct ÷ 4); ntm = Int32((rt + tr - 1) ÷ tr); ntk = Int32(1); while ntk * 2 * ntm * ntn <= 256; ntk *= Int32(2); end
-    c1 = kloop(R, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, t8)
-    c2 = nB == 2 ? kloop(R, sm, oA, OPD(oB.mode == 3 ? lp(UInt8, mt(R, m + Int32(1), 0)) : oB.p, oB.dt, oB.mode, oB.e, oB.nk, oB.ms, oB.ks, oB.off, m + Int32(1), oB.nm), rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, t8) : c1
+    c1 = kl(R, sm, oA, oB, rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, t8)
+    c2 = nB == 2 ? kl(R, sm, oA, OPD(oB.mode == 3 ? lp(UInt8, mt(R, m + Int32(1), 0)) : oB.p, oB.dt, oB.mode, oB.e, oB.nk, oB.ms, oB.ks, oB.off, m + Int32(1), oB.nm), rt, ct, nr, no, m0, n0, K, tid, ntm, ntn, ntk, t8) : c1
     act = tid < ntm * ntn * ntk; tk = tid ÷ (ntm * ntn); rem = tid % (ntm * ntn); tm = rem ÷ ntn; tn = rem % ntn
     o1 = nd(R, n, N_O1); o2 = nd(R, n, N_O2); e3 = nd(R, n, N_I3); f1 = ndf(R, n, 0); f2 = ndf(R, n, 1)
     epi == EP_LSE && bar()
@@ -623,6 +636,12 @@ end
         f(rowof(R, rk, Int64(tile) * rt + i ÷ w), i % w); i += 256
     end
 end
+@inline function foreach_row(f, R::RQ, n, tile, w, tid)    # f(r) once a row, resolving its edges; its result g(k) over k < w
+    rt = pln(R, n, NP_RT); rk = nd(R, n, N_ROWS); tot = min(rt, nrows(R, n) - Int64(tile) * rt)
+    for j in 0:tot-1; g = f(rowof(R, rk, Int64(tile) * rt + j)); k = Int64(tid); while k < w; g(k); k += 256; end; end
+end
+struct ER; p::LP{UInt8}; d::Int32; end                       # a row of an edge, resolved once
+@inline er(R::RQ, e, r) = ER(eaddr(R, e, r), ed(R, e, E_DT)); @inline (x::ER)(k) = rdv(x.p, x.d, Int64(k)); @inline wr!(x::ER, v, k) = wrv!(x.p, x.d, v, Int64(k))
 @inline rsv(R::RQ, e, r, b) = ld(lp(Float32, eaddr(R, e, r)), Int64(b))
 @inline ev(R::RQ, e, r, k) = rdv(eaddr(R, e, r), ed(R, e, E_DT), Int64(k))
 @inline ev!(R::RQ, e, r, v, k) = wrv!(eaddr(R, e, r), ed(R, e, E_DT), v, Int64(k))
@@ -636,8 +655,8 @@ end
     while i - g < tot
         s = 0.0f0; r = Int32(0); b = Int64(0)
         if i < tot
-            r = rowof(R, rk, Int64(tile) * rt + i ÷ nb); b = i % nb
-            for q in lane:16:D-1; v = ev(R, e, r, off + b * D + q); s = fma(v, v, s); end
+            r = rowof(R, rk, Int64(tile) * rt + i ÷ nb); b = i % nb; xr = er(R, e, r); c0 = off + b * D
+            for q in lane:64:D-1; v1 = xr(c0 + q); v2 = xr(c0 + q + 16); v3 = xr(c0 + q + 32); v4 = xr(c0 + q + 48); s = fma(v4, v4, fma(v3, v3, fma(v2, v2, fma(v1, v1, s)))); end   # (D a multiple of 64: four loads in flight)
         end
         sm[tid + 1] = s; bar()
         if lane == 0 && i < tot
@@ -646,15 +665,17 @@ end
         end
         bar()
         if o2 > 0 && i < tot                                 # the normalized row x rs w
-            for q in lane:16:D-1; c = off + b * D + q; ev!(R, o2, r, ev(R, e, r, c) * sm[300 + g] * ld(wv, c), c); end
+            xr = er(R, e, r); yr = er(R, o2, r); c0 = off + b * D; rg = sm[300 + g]
+            for q in lane:32:D-1; c = c0 + q; v1 = xr(c); v2 = xr(c + 16); w1 = ld(wv, c); w2 = ld(wv, c + 16); wr!(yr, v1 * rg * w1, c); wr!(yr, v2 * rg * w2, c + 16); end
         end
         bar(); i += 16
     end
 end
 @inline function resid!(R::RQ, n, tile, tid)                # x1 = x + w rs o
     x = nd(R, n, N_I1); o = nd(R, n, N_I2); rs = nd(R, n, N_I3); w = vp(R, nd(R, n, N_WV)); out = nd(R, n, N_O1)
-    foreach_el(R, n, tile, NE, tid) do r, k
-        ev!(R, out, r, ev(R, x, r, k) + ld(w, k) * rsv(R, rs, r, 0) * ev(R, o, r, k), k)
+    foreach_row(R, n, tile, NE, tid) do r
+        xr = er(R, x, r); orr = er(R, o, r); yr = er(R, out, r); sc = rsv(R, rs, r, 0)
+        k -> wr!(yr, xr(k) + ld(w, k) * sc * orr(k), k)
     end
 end
 @inline function silub!(R::RQ, n, tile, tid)                # gu1 = gs u3 silu'(u1), gu3 = gs silu(u1)
@@ -667,13 +688,17 @@ end
 @inline function conv!(R::RQ, n, tile, tid)                 # win 0: h = B x; win 1: cv = taps * h, y = C cv
     bcx = nd(R, n, N_I1); h = nd(R, n, N_WIN) == 0 ? nd(R, n, N_O1) : nd(R, n, N_I2)
     if nd(R, n, N_WIN) == 0
-        foreach_el(R, n, tile, NE, tid) do r, k; ev!(R, h, r, ev(R, bcx, r, k) * ev(R, bcx, r, 2NE + k), k); end
+        foreach_row(R, n, tile, NE, tid) do r; bx = er(R, bcx, r); hr = er(R, h, r); k -> wr!(hr, bx(k) * bx(2NE + k), k); end
     else
         y = nd(R, n, N_O1); cv = nd(R, n, N_O2); taps = vp(R, nd(R, n, N_WV))
-        foreach_el(R, n, tile, NE, tid) do r, k
-            s = rw(R, r, 0); pos = rw(R, r, 1); acc = 0.0f0
-            for t in 0:6; p = pos - 6 + t; p >= 0 && (acc = fma(ld(taps, Int64(k) * 7 + t), rdv(caddr(R, h, s, p), BF, Int64(k)), acc)); end
-            ev!(R, cv, r, acc, k); ev!(R, y, r, ev(R, bcx, r, NE + k) * acc, k)
+        foreach_row(R, n, tile, NE, tid) do r
+            s = rw(R, r, 0); pos = rw(R, r, 1); bx = er(R, bcx, r); cr = er(R, cv, r); yr = er(R, y, r)
+            Base.Cartesian.@nexprs 7 t -> (p_t = pos - 7 + t; a_t = caddr(R, h, s, p_t))   # (the taps' rows, once a row)
+            k -> begin
+                acc = 0.0f0
+                Base.Cartesian.@nexprs 7 t -> (p_t >= 0 && (acc = fma(ld(taps, Int64(k) * 7 + (t - 1)), rdv(a_t, BF, Int64(k)), acc)))
+                wr!(cr, acc, k); wr!(yr, bx(NE + k) * acc, k)
+            end
         end
     end
 end
@@ -740,15 +765,15 @@ end
 @inline function rope!(R::RQ, n, tile, tid)                 # qr, kr rotated; v to its cache
     qkv = nd(R, n, N_I1); rsq = nd(R, n, N_I2); rsk = nd(R, n, N_I3); qr = nd(R, n, N_O1); kr = nd(R, n, N_O2); v = nd(R, n, N_O3)
     wq = vp(R, nd(R, n, N_WV)); wk = vp(R, nd(R, n, N_D)); tbl = nd(R, n, N_TBL)
-    foreach_el(R, n, tile, NE + 2NKV * HD, tid) do r, k
-        pos = rw(R, r, 1)
-        if k < NE
-            j = k ÷ HD; q = k % HD; a = ev(R, qkv, r, k) * ld(wq, q) * rsv(R, rsq, r, j); qp = q < 64 ? q + 64 : q - 64
-            b = ev(R, qkv, r, j * HD + qp) * ld(wq, qp) * rsv(R, rsq, r, j); ev!(R, qr, r, rotv(R, tbl, pos, q, a, b), k)
+    foreach_row(R, n, tile, NE + 2NKV * HD, tid) do r
+        pos = rw(R, r, 1); qk = er(R, qkv, r); qo = er(R, qr, r); ko = er(R, kr, r); vo = er(R, v, r); sq = lp(Float32, eaddr(R, rsq, r)); sk = lp(Float32, eaddr(R, rsk, r))
+        k -> if k < NE
+            j = k ÷ HD; q = k % HD; a = qk(k) * ld(wq, q) * ld(sq, j); qp = q < 64 ? q + 64 : q - 64
+            b = qk(j * HD + qp) * ld(wq, qp) * ld(sq, j); wr!(qo, rotv(R, tbl, pos, q, a, b), k)
         elseif k < NE + NKV * HD
-            kk = k - NE; j = kk ÷ HD; q = kk % HD; a = ev(R, qkv, r, k) * ld(wk, q) * rsv(R, rsk, r, j); qp = q < 64 ? q + 64 : q - 64
-            b = ev(R, qkv, r, NE + j * HD + qp) * ld(wk, qp) * rsv(R, rsk, r, j); ev!(R, kr, r, rotv(R, tbl, pos, q, a, b), kk)
-        else; ev!(R, v, r, ev(R, qkv, r, k), k - NE - NKV * HD)
+            kk = k - NE; j = kk ÷ HD; q = kk % HD; a = qk(k) * ld(wk, q) * ld(sk, j); qp = q < 64 ? q + 64 : q - 64
+            b = qk(NE + j * HD + qp) * ld(wk, qp) * ld(sk, j); wr!(ko, rotv(R, tbl, pos, q, a, b), kk)
+        else; wr!(vo, qk(k), k - NE - NKV * HD)
         end
     end
 end
@@ -756,7 +781,7 @@ end
 @inline function attn!(R::RQ, sm, n, tile, j, tid)         # the query tile: qt rows, 16 a pass of the thread layout (tr, tc), so qt / 16 rows a thread
     qr = nd(R, n, N_I1); kr = nd(R, n, N_I2); v = nd(R, n, N_I3); qkv = nd(R, n, N_I4); ao = nd(R, n, N_O1); lse = nd(R, n, N_O2); win = nd(R, n, N_WIN)
     qt = Int64(pln(R, n, NP_RT)); r0 = Int64(tile) * qt; nr = min(qt, Int64(R.P) - r0); tr = tid ÷ 16; tc = tid % 16; g = j ÷ 4
-    ko = qt * HD; vo = ko + 2048; so = vo + 2048; po = so + qt * 16; mo_ = po + qt * 16; lo = mo_ + qt   # smem: Q, K, V, scores, p, running max, running sum
+    ko = qt * HD; vo = ko + 16 * (HD + 1); so = vo + 2048; po = so + qt * 16; mo_ = po + qt * 16; lo = mo_ + qt   # smem: Q, K (rows HD + 1 apart: no bank conflicts), V, scores, p, running max, running sum
     for i in tid:256:qt*HD-1; (r = i ÷ HD; r < nr) && (sm[i + 1] = ev(R, qr, r0 + r, j * HD + i % HD)); end
     Base.Cartesian.@nexprs 16 d -> (o_d = 0.0f0)
     if tid < qt; sm[mo_ + tid + 1] = -Inf32; sm[lo + tid + 1] = 0.0f0; end
@@ -772,13 +797,16 @@ end
         while kt <= hi
             bar()
             kb = caddr(R, kr, s0, kt); vb = caddr(R, v, s0, kt); ebk = ebytes(R, kr); ebv = ebytes(R, v)
-            for i in tid:256:16*HD-1; c = i ÷ HD; ok = kt + c <= hi; sm[ko + i + 1] = ok ? rdv(kb + c * ebk, BF, g * HD + i % HD) : 0.0f0; sm[vo + i + 1] = ok ? rdv(vb + c * ebv, BF, g * HD + i % HD) : 0.0f0; end
+            let c = tid >> 4, dd = Int64(tid & 15) << 3, ok = kt + (tid >> 4) <= hi      # a key's 8 dims a thread: one 16-byte load each of K and V
+                kv = ok ? rd8(kb + c * ebk, BF, g * HD + dd) : ntuple(_ -> 0.0f0, 8); vv = ok ? rd8(vb + c * ebv, BF, g * HD + dd) : ntuple(_ -> 0.0f0, 8)
+                Base.Cartesian.@nexprs 8 e -> (sm[ko + c * (HD + 1) + dd + e] = kv[e]; sm[vo + c * HD + dd + e] = vv[e])
+            end
             bar()
             kp = kt + tc
             Base.Cartesian.@nexprs 2 b -> begin
                 s_b = -Inf32
                 if rb_b < nr && sg_b == s0 && kp <= pos_b && kp >= pos_b - (win > 0 ? win - 1 : pos_b) && kp <= hi
-                    s_b = 0.0f0; for d in 0:HD-1; s_b = fma(sm[rb_b * HD + d + 1], sm[ko + tc * HD + d + 1], s_b); end; s_b *= SCALE
+                    s_b = 0.0f0; for d in 0:HD-1; s_b = fma(sm[rb_b * HD + d + 1], sm[ko + tc * (HD + 1) + d + 1], s_b); end; s_b *= SCALE
                 end
                 ac_b && (sm[so + rb_b * 16 + tc + 1] = s_b)
             end
@@ -793,7 +821,7 @@ end
                 if ac_b
                     tc == 0 && (sm[mo_ + rb_b + 1] = mx_b; l = sm[lo + rb_b + 1] * sc_b; for c in 0:15; l += sm[po + rb_b * 16 + c + 1]; end; sm[lo + rb_b + 1] = l)
                     Base.Cartesian.@nexprs 8 d -> (o_{(b - 1) * 8 + d} *= sc_b)
-                    for c in 0:15; pc = sm[po + rb_b * 16 + c + 1]; Base.Cartesian.@nexprs 8 d -> (o_{(b - 1) * 8 + d} = fma(pc, sm[vo + c * HD + tc * 8 + d], o_{(b - 1) * 8 + d})); end
+                    for c in 0:15; pc = sm[po + rb_b * 16 + c + 1]; Base.Cartesian.@nexprs 8 d -> (o_{(b - 1) * 8 + d} = fma(pc, sm[vo + c * HD + tc + 16 * (d - 1) + 1], o_{(b - 1) * 8 + d})); end
                 end
             end
             kt += 16
@@ -805,14 +833,14 @@ end
     Base.Cartesian.@nexprs 2 b -> begin
         if rb_b < nr
             l = sm[lo + rb_b + 1]; gt = sigm(ev(R, qkv, r0 + rb_b, NE + 2NKV * HD + j)); a = eaddr(R, ao, r0 + rb_b)
-            Base.Cartesian.@nexprs 8 d -> wrv!(a, BF, o_{(b - 1) * 8 + d} / l * gt, Int64(j) * HD + tc * 8 + d - 1)
+            Base.Cartesian.@nexprs 8 d -> wrv!(a, BF, o_{(b - 1) * 8 + d} / l * gt, Int64(j) * HD + tc + 16 * (d - 1))
             tc == 0 && wrv!(eaddr(R, lse, r0 + rb_b), F32, sm[mo_ + rb_b + 1] + log(l), Int64(j))
         end
     end
 end
 @inline pk2(a::Float32, b::Float32) = reinterpret(Float32, (reinterpret(UInt32, a) >> 16) | (reinterpret(UInt32, b) & 0xffff0000))   # two BF16 values in a word
 @inline up2(w::Float32) = (reinterpret(Float32, reinterpret(UInt32, w) << 16), reinterpret(Float32, reinterpret(UInt32, w) & 0xffff0000))
-@inline function attb!(R::RQ, sm, n, tile, col, tid, kvpass::Bool)   # the tile (key tile in the kv pass, query tile in the q pass): qt rows, qt / 16 rows a thread; the kept tile's BF16 rows are packed two a word
+@inline function attb!(R::RQ, sm, n, tile, col, tid, kvpass::Bool)   # the tile (key tile in the kv pass, query tile in the q pass): qt rows, qt / 16 a thread; BF16 rows packed two a word
     qr = nd(R, n, N_I1); kr = nd(R, n, N_I2); v = nd(R, n, N_I3); qkv = nd(R, n, N_I4); ao = nd(R, n, N_M); gao = nd(R, n, N_NM); lse = nd(R, n, N_D); out = nd(R, n, N_O1); win = nd(R, n, N_WIN)
     qt = Int64(pln(R, n, NP_RT)); rp = qt ÷ 16; t0 = Int64(tile) * qt; nt = cld(Int64(R.P), 16); tr = tid ÷ 16; tc = tid % 16
     Base.Cartesian.@nexprs 16 d -> (k_d = 0.0f0); Base.Cartesian.@nexprs 16 d -> (v_d = 0.0f0)   # (the tile's sub-block b: 8 (b - 1) + d)
@@ -986,6 +1014,45 @@ end
     v = nd(R, n, N_WV); p = vp(R, v); mo = vmo(R, v); len = ld(R.vec, Int64(v - 1) * VF + 1); f = ndf(R, n, 0); i = Int64(tid)
     while i < len; st!(p, ld(p, i) - f * ld(mo, i), i); i += 256; end
 end
+@inline function sample!(R::RQ, sm, n, tile, tid)           # a loss row's next token: each thread keeps its STOPK largest logits, a block-wide max a round merges them (ties to the lower id), then temperature, top-p, a draw
+    lg = nd(R, n, N_I1); out = nd(R, n, N_O1); rt = pln(R, n, NP_RT); V0 = 0; I0 = 5120; S0 = 10240; tl = V0 + (STOPK - 1) * 256 + tid + 1
+    for j in 0:min(rt, nrows(R, n) - Int64(tile) * rt)-1
+        i = Int64(tile) * rt + j; r = rowof(R, LOSS, i); a = lp(Float32, eaddr(R, lg, r))
+        for q in 0:STOPK-1; sm[V0 + q * 256 + tid + 1] = -Inf32; sm[I0 + q * 256 + tid + 1] = reinterpret(Float32, typemax(Int32)); end
+        ins(x, e) = if x > sm[tl]                          # (x beats the thread's smallest: it moves up past what it beats)
+            p = STOPK - 1; while p > 0 && x > sm[V0 + (p - 1) * 256 + tid + 1]; sm[V0 + p * 256 + tid + 1] = sm[V0 + (p - 1) * 256 + tid + 1]; sm[I0 + p * 256 + tid + 1] = sm[I0 + (p - 1) * 256 + tid + 1]; p -= 1; end
+            sm[V0 + p * 256 + tid + 1] = x; sm[I0 + p * 256 + tid + 1] = reinterpret(Float32, e)
+        end
+        for c in 0:NV÷1024-1
+            e = Int32(tid + c * 1024); x1 = ld(a, e); x2 = ld(a, e + Int32(256)); x3 = ld(a, e + Int32(512)); x4 = ld(a, e + Int32(768))
+            ins(x1, e); ins(x2, e + Int32(256)); ins(x3, e + Int32(512)); ins(x4, e + Int32(768))
+        end
+        hp = 0
+        for q in 1:STOPK
+            ie = hp < STOPK ? reinterpret(Int32, sm[I0 + hp * 256 + tid + 1]) : typemax(Int32); sm[S0 + tid + 1] = hp < STOPK ? sm[V0 + hp * 256 + tid + 1] : -Inf32; sm[S0 + 257 + tid] = reinterpret(Float32, ie); bar()
+            s = 128; while s > 0
+                if tid < s
+                    v2 = sm[S0 + tid + 1 + s]; e2 = reinterpret(Int32, sm[S0 + 257 + tid + s]); v1 = sm[S0 + tid + 1]
+                    (v2 > v1 || (v2 == v1 && e2 < reinterpret(Int32, sm[S0 + 257 + tid]))) && (sm[S0 + tid + 1] = v2; sm[S0 + 257 + tid] = reinterpret(Float32, e2))
+                end
+                bar(); s >>= 1
+            end
+            we = reinterpret(Int32, sm[S0 + 257]); ie == we && (hp += 1)
+            tid == 0 && (sm[S0 + 513 + q] = sm[S0 + 1]; sm[S0 + 541 + q] = sm[S0 + 257]); bar()
+        end
+        if tid == 0
+            mx = sm[S0 + 514]; c = 0.0f0; for q in 1:STOPK; c += exp((sm[S0 + 513 + q] - mx) / STEMP); sm[S0 + 571 + q] = c; end
+            kc = STOPK; for q in STOPK-1:-1:1; sm[S0 + 571 + q] >= STOPP * c && (kc = q); end
+            h = R.seed ⊻ (UInt32(R.step) * 0x9e3779b1) ⊻ (UInt32(i) * 0x85ebca6b); h ⊻= h >> 16; h *= 0x85ebca6b; h ⊻= h >> 13; h *= 0xc2b2ae35; h ⊻= h >> 16
+            tg = Float32(h >> 8) * 5.9604645f-8 * sm[S0 + 571 + kc]; pk = kc; for q in kc-1:-1:1; sm[S0 + 571 + q] >= tg && (pk = q); end
+            tk = reinterpret(Int32, sm[S0 + 541 + (R.samp == 1 ? 1 : pk)]); wrv!(eaddr(R, out, r), F32, Float32(tk), 0)
+            pint(reinterpret(LP{UInt8}, R.rowsn)) != 0 && st!(R.rowsn, tk, 4r + 2)
+            pint(reinterpret(LP{UInt8}, R.ring)) != 0 && st!(R.ring, tk, Int64(R.step - 1) * 128 + i)
+        end
+        bar()
+    end
+    fence()
+end
 @inline function exec!(R::RQ, sm, n, tile, col, tid)
     k = nd(R, n, N_KIND)
     if nd(R, n, N_LVL) == WEIGHTS && (k == GEMM || k == STEP || k == STAGE) && nd(R, n, N_RS) > 0   # an untouched momentum: nothing to do
@@ -1015,6 +1082,7 @@ end
     elseif k == STAGE; stage!(R, n, tile, tid)
     elseif k == MOMU; momu!(R, n, tile, tid)
     elseif k == STEPV; stepv!(R, n, tid)
+    elseif k == SAMPLE; sample!(R, sm, n, tile, tid)
     end
 end
 # ---- the kernel: block 0 derives the plan; every block claims tasks in order ----
@@ -1023,11 +1091,11 @@ end
     tid = Int32(KI.get_local_id(Int32).x - 1); gid = Int32(KI.get_group_id(Int32).x - 1)
     if gid == 0 && tid == 0
         t0 = tick(); R.reuse == 0 && derive!(R); fence(); R.dbg & 64 != 0 && atomst!(R.cnt + 4 * (R.nflag - 4 * (Int64(R.nn) + 1)), UInt32((tick() - t0) >> 8))
-        atomst!(R.cntH + 4 * (R.nflag - 3), UInt32(pl(R, PH_STAT) + 16 * pl(R, PH_NT))); atomst!(R.q + 4, R.gen)
+        atomst!(R.cntH + 4 * (R.nflag - 3), UInt32(pl(R, PH_STAT) + 16 * pl(R, PH_NT))); atomst!(R.q + 4, R.gen | (atomld(R.cntH + 4 * (R.nflag - 5)) != 0 ? 0x80000000 : UInt32(0)))   # (a host-set word aborts the request: its blocks skip every task)
     end
-    if tid == 0; while atomld(R.q + 4) != R.gen; end; end
+    if tid == 0; v = atomld(R.q + 4); while v & 0x7fffffff != R.gen; v = atomld(R.q + 4); end; si[2] = Int32(v >> 31); end
     bar(); fence()
-    if pl(R, PH_STAT) == 0
+    if pl(R, PH_STAT) == 0 && si[2] == 0
         nt = pl(R, PH_NT)
         while true
             tid == 0 && (si[1] = Int32(atomadd!(R.q, UInt32(1))))
@@ -1090,7 +1158,7 @@ function load(dir; train = false, ncard = ndev(), hostgb = 6.0, reserve = 3.5e9,
     ca = 0; cb = 0
     for e in 1:ne
         G.edge[EF*(e-1)+E_CACHE+1] != 0 || continue; w = G.edge[EF*(e-1)+E_W+1] * (G.edge[EF*(e-1)+E_DT+1] == BF ? 2 : 4); reach = G.edge[EF*(e-1)+E_REACH+1]
-        reach > 0 ? (cb += nextpow(2, reach + 64) * w) : (ca += w)
+        reach > 0 ? (cb += nextpow(2, reach + BURST) * w) : (ca += w)
     end
     slotsz = ca * cap + cb; S = Sys(G, g, dir, Card[], train, aH, aHd, nH, cntH, cntHd, Tuple{String,Ptr{UInt8},Int}[], 0, slotsz, nslot, cap, UInt32(0), Int64[], 0, Dict{Tuple{Int,Int},Any}())
     Ebf = tensor(g, "model.embed_tokens.weight"); Ehost = Ptr{UInt8}(0); Ehd = UInt64(0)
@@ -1143,14 +1211,15 @@ function load(dir; train = false, ncard = ndev(), hostgb = 6.0, reserve = 3.5e9,
     S
 end
 const DBG = Ref(parse(Int, get(ENV, "LFM3_DBG", "0")))
-function rq(S::Sys, C::Card, P, PL, NU, NS, wanted; f2 = 1.0, iacc = 1.0, reuse = 0)
-    G = S.G; nf = dalloc(4 * length(G.nodef)); up!(nf, 0, G.nodef); push!(C.bufs, nf)   # (nodef: its own copy, the lr may change)
+function rq(S::Sys, C::Card, P, PL, NU, NS, wanted; f2 = 1.0, iacc = 1.0, reuse = 0, samp = 0, seed = 0, step = 0, rows = addr(C.rows), segs = addr(C.segs), rowsn = 0, ring = 0, nf = nothing)
+    G = S.G; nf === nothing && (nf = dalloc(4 * length(G.nodef)); up!(nf, 0, G.nodef); push!(C.bufs, nf))   # (nodef: its own copy, the lr may change)
     RQ(Int32(P), Int32(PL), Int32(NU), Int32(NS), Int64(wanted), Int32(C.nblk), Int32(C.i), Int32(length(S.cards)), S.gen, Int32(G.nn), Int32(G.ne), Int32(S.cap),
        Float32(f2), Float32(iacc), Float32(1 / max(PL, 1)),
-       lp(Int32, addr(C.rows)), lp(Int32, addr(C.lrows)), lp(Int32, addr(C.linv)), lp(Float32, addr(C.wgt)), lp(Int32, addr(C.uniq)), lp(Int32, addr(C.urows)), lp(Int32, addr(C.segs)),
+       lp(Int32, rows), lp(Int32, addr(C.lrows)), lp(Int32, addr(C.linv)), lp(Float32, addr(C.wgt)), lp(Int32, addr(C.uniq)), lp(Int32, addr(C.urows)), lp(Int32, segs),
        lp(Int32, addr(C.node)), lp(Float32, addr(nf)), lp(Int32, addr(C.edge)), lp(Int64, addr(C.matd)), lp(Int64, addr(C.vecd)), lp(Float32, addr(C.rope)),
        lp(Int64, addr(C.plan)), lp(UInt32, addr(C.cnt)), lp(UInt32, S.cntHd), lp(UInt32, addr(C.q)),
-       lp(UInt8, addr(C.aV)), Int64(C.nV), lp(UInt8, S.aHd), Int64(S.nH), lp(UInt8, S.slots), Int64(S.slotsz), Int32(DBG[]), Int32(reuse), Int64(NFLAG))
+       lp(UInt8, addr(C.aV)), Int64(C.nV), lp(UInt8, S.aHd), Int64(S.nH), lp(UInt8, S.slots), Int64(S.slotsz), Int32(DBG[]), Int32(reuse), Int64(NFLAG),
+       Int32(samp), UInt32(seed), Int32(step), lp(Int32, rowsn), lp(Int32, ring))
 end
 function resident(C::Card, S::Sys)                         # the blocks the card runs at once
     k = C.k; A = rq(S, C, 1, 1, 1, 1, 1)
@@ -1165,18 +1234,18 @@ function resident(C::Card, S::Sys)                         # the blocks the card
     max(1, Int(nb[])) * KI.multiprocessor_count(BE)
 end
 # a request: rows, segments, loss rows and weights, wanted
-const SIGS = Dict{Any,UInt}(); const HUSED = Dict{Any,Int}()   # per system: the shape of the last request (its plan stands), the host cells a request has written
-function request!(S::Sys, rows::Matrix{Int32}, segs::Matrix{Int32}, lrows::Vector{Int32}, wgt::Vector{Float32}, wanted; f2 = 1.0, iacc = 1.0)
+const SIGS = Dict{Any,UInt}(); const HUSED = Dict{Any,Int}()   # per system: the last request's shape (its plan stands), the host cells written
+function request!(S::Sys, rows::Matrix{Int32}, segs::Matrix{Int32}, lrows::Vector{Int32}, wgt::Vector{Float32}, wanted; f2 = 1.0, iacc = 1.0, samp = 0, seed = 0)
     P = size(rows, 2); PL = length(lrows); NS = size(segs, 2); S.gen += 1
     linv = fill(Int32(-1), P); for (i, r) in enumerate(lrows); linv[r+1] = i - 1; end
     order = sortperm(rows[3, :]); urows = Int32.(order .- 1); uniq = Int32[]; i = 1
     while i <= P; j = i; while j < P && rows[3, order[j+1]] == rows[3, order[i]]; j += 1; end; push!(uniq, i - 1, j - i + 1); i = j + 1; end
-    sig = hash((P, PL, length(uniq) ÷ 2, NS, wanted, DBG[], [(segs[1, j], segs[1, j] >= 0 ? Int32(0) : segs[2, j]) for j in 1:NS])); reuse = get(SIGS, S, UInt(0)) == sig ? 1 : 0   # the plan of the last request stands if it was this shape (a slot segment's length is not read by the planner)
+    sig = hash((P, PL, length(uniq) ÷ 2, NS, wanted, samp, DBG[], [(segs[1, j], segs[1, j] >= 0 ? Int32(0) : segs[2, j]) for j in 1:NS])); reuse = get(SIGS, S, UInt(0)) == sig ? 1 : 0   # the last request's plan stands if it had this shape (the planner does not read a slot segment's length)
     hu0 = get(HUSED, S, -1); hu = hu0 < 0 ? NFLAG : hu0; ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t), S.cntH, 0, 4 * min(NFLAG, hu + 4096)); ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t), S.cntH + 4 * (NFLAG - 256), 0, 4 * 256)   # (the cells a request wrote are below the largest plan seen; the rest were never written)
     for C in S.cards
         dev!(C.i + 1); up!(C.rows, 0, vec(rows)); up!(C.segs, 0, vec(segs)); up!(C.lrows, 0, lrows); up!(C.linv, 0, linv); up!(C.wgt, 0, wgt); up!(C.uniq, 0, uniq); up!(C.urows, 0, urows)
         up!(C.q, 0, UInt32[0, 0, 0, 0]); fill!(C.cnt, 0)
-        R = rq(S, C, P, PL, length(uniq) ÷ 2, NS, wanted; f2, iacc, reuse); C.k(R; ndrange = 256 * C.nblk)
+        R = rq(S, C, P, PL, length(uniq) ÷ 2, NS, wanted; f2, iacc, reuse, samp, seed, step = 1); C.k(R; ndrange = 256 * C.nblk)
     end
     await!(S); for C in S.cards; dev!(C.i + 1); sync(); pop!(C.bufs); end
     dev!(1); dn!(S.plan, S.cards[1].plan, 0)
@@ -1185,18 +1254,7 @@ function request!(S::Sys, rows::Matrix{Int32}, segs::Matrix{Int32}, lrows::Vecto
     st == 0 || (delete!(SIGS, S); delete!(HUSED, S); n = S.plan[PH_S0+1]; error("request: status $st, node $n (kind $(S.G.node[NF*(n-1)+N_KIND+1])), VRAM $(S.plan[PH_VUSE+1]), host $(S.plan[PH_HUSE+1])"))
     nothing
 end
-# the update, a request a slice: consecutive groups (a matrix's nodes) packed up to `seconds` of the rate measured on the slices before (Muon: flops a second; momentum steps: elements a second)
-const UPDCUR = Ref(1); const UPDRATE = zeros(2)
-function stepslice!(S::Sys; seconds = 10.0)                 # the next slice; true when the step is done
-    U = S.G.upd; i = UPDCUR[]; i == 1 && fill!(UPDRATE, 0.0)   # (a step measures its own rates: an untouched momentum is skipped on the device, a rate carried over would be too high)
-    cost(u) = u[3] > 0 ? u[3] : u[4]; cls(u) = u[3] > 0 ? 1 : 2; c = cls(U[i]); lim = UPDRATE[c] > 0 ? 0.8 * seconds * UPDRATE[c] : 0.0   # (unmeasured: one group, to measure)
-    j = i; tot = cost(U[i])
-    while j < length(U) && (cost(U[j+1]) == 0 || (cls(U[j+1]) == c && tot + cost(U[j+1]) <= lim)); j += 1; tot += cost(U[j]); end
-    t0 = time(); request!(S, reshape(Int32[0, 0, 0, -1], 4, 1), reshape(Int32[-1, 1], 2, 1), Int32[0], Float32[1], 8 | (Int64(U[i][1]) << 8) | (Int64(U[j][2]) << 32)); dt = time() - t0
-    tot > 0 && dt > 0.05 && (UPDRATE[c] = tot / dt); UPDCUR[] = j == length(U) ? 1 : j + 1; j == length(U)
-end
-step!(S::Sys; seconds = 10.0) = (UPDCUR[] = 1; while !stepslice!(S; seconds); end)
-await!(S::Sys) = nothing; prof(S::Sys, C::Card) = nothing   # (test/lfm3-dev.jl)
+await!(::Sys) = nothing; prof(::Sys, ::Card) = nothing   # (test/lfm3-dev.jl)
 # an edge's rows as a matrix (width x rows): from VRAM or host memory
 function fetch(S::Sys, e::Int, nr; card = 0, T = Float32)
     p = S.G.edge[EF*(e-1)+E_PROD+1]; card == 0 && (card = p > 0 ? S.G.node[NF*(p-1)+N_CARD+1] + 1 : 1)   # the producer's card holds it: that card's plan
@@ -1215,24 +1273,4 @@ function logits(S::Sys, ids::Vector{Int}; lrows = Int32.(0:length(ids)-1))
     request!(S, rows, reshape(Int32[-1, P], 2, 1), lrows, ones(Float32, length(lrows)), 1)
     fetch(S, S.G.names[:lg], length(lrows))
 end
-function kl(S::Sys, ids, refpath, n)
-    t0 = time(); Lg = logits(S, ids[1:n]); tp = time() - t0
-    ref = Mmap.mmap(refpath, Matrix{UInt16}, (NV, n)); kls = Float64[]; top = 0
-    for p in 1:n
-        r = Float64.(bf32.(view(ref, :, p))); o = Float64.(view(Lg, :, p)); (all(isfinite, r) && all(isfinite, o)) || (push!(kls, Inf); continue)
-        lr = r .- (maximum(r) + log(sum(exp.(r .- maximum(r))))); lo = o .- (maximum(o) + log(sum(exp.(o .- maximum(o)))))
-        push!(kls, sum(exp.(lr) .* (lr .- lo))); top += argmax(r) == argmax(o)
-    end
-    m = length(kls)
-    @printf("KL vs BF16 over %d positions: mean %.6f, median %.6f, max %.5f; top-1 %.4f; %.1f s (%.1f tok/s)\n", m, sum(kls) / m, sort(kls)[cld(m, 2)], maximum(kls), top / m, tp, n / tp)
-end
-function main(args)
-    arg(k, d) = (i = findfirst(==(k), args); i === nothing ? d : args[i+1])
-    if (i = findfirst(==("--kl"), args)) !== nothing
-        n = parse(Int, args[i+1]); ref = args[i+2]; S = load(arg("--model", expanduser("~/models/lfm3-1.7b-base")); nslot = 0)
-        ids = Int.(reinterpret(Int32, read(replace(ref, ".logits.bf16" => ".ids"))))
-        kl(S, ids, ref, n)
-    end
-end
 const NPMAX = Ref(1568)   # positions a window: what the pool holds (load sets it)
-(abspath(PROGRAM_FILE) == @__FILE__) && main(ARGS)

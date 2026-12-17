@@ -21,6 +21,14 @@ no `progress` for 12.5 s or a `pct` outside 0-100. A shim's `run` has `messages`
 
 ## Service unit
 
+For the ChatGPT web shim, [hosts/engi.yaml](hosts/engi.yaml) shows a
+single-service host. It reads the
+[maintained service definition](https://github.com/nm-z/ai-mux/blob/main/config/mux/services/chatgpt/service.yaml)
+from the ai-mux checkout. That checkout supplies `llm-mux-chatgpt` and
+the shim uses kwin-mcp for the isolated browser. When the host already
+uses that services directory, keep its existing entries and enable
+`chatgpt` in the same `services` map.
+
     install -m755 bin/mux ~/.local/bin/mux
     install -Dm644 mux.service ~/.config/systemd/user/mux.service
     systemctl --user daemon-reload && systemctl --user enable --now mux && loginctl enable-linger $USER
