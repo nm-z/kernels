@@ -1,1 +1,0 @@
-PASS_SYNTHETIC_IO: strided layout, exact sizes, exclusive files, failed-read cleanup, overflow, bounds, CLI and node names

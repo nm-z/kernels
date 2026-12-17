@@ -1,1 +1,0 @@
-CAPTURE_FAILED exit=1

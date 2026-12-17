@@ -1,3 +1,0 @@
-2026-10-18T05:50:50Z
-/home/nate/models/flash-next-q20/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf size=37623740192 inode=86554263 mtime=1791929678
-/home/nate/models/flash-next-q20/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf size=28800138432 inode=86554261 mtime=1791929645

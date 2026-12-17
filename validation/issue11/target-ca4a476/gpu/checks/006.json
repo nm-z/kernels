@@ -1,1 +1,0 @@
-{"type":"frozen_cutoff","length":517,"metrics":[{"name":"scaled_score_error","max_abs":0,"max_relative":0,"rms":0,"normalized_rms":0,"enforced":true,"pass":true}],"failures":0,"status":"PASS_NATIVE","candidate_backend":"SM52","local_parity_checks":2,"local_parity_failures":0,"gpu_launches":2,"gpu_executed":true,"checkpoint_conformance":false}

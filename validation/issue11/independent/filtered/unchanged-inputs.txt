@@ -1,8 +1,0 @@
-kern/qsa_model_reference: OK
-kern/qsa_model_reference.c: OK
-kern/qsa_reference_trace.h: OK
-/home/nate/codex/issue11-continue-XDHJ8Fal/reference-ids.txt: OK
-/home/nate/codex/issue11-continue-XDHJ8Fal/reference-build/bin/libggml-base.so.0.26.0: OK
-/home/nate/codex/issue11-continue-XDHJ8Fal/reference-build/bin/libggml-cpu.so.0.26.0: OK
-/home/nate/codex/issue11-continue-XDHJ8Fal/reference-build/bin/libggml.so.0.26.0: OK
-/home/nate/codex/issue11-continue-XDHJ8Fal/reference-build/bin/libllama.so.0.6.0: OK

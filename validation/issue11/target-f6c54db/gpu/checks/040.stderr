@@ -1,1 +1,0 @@
-qsa_oracle_gpu: device=Tesla M60 ordinal=0 sm=5.2 driver=11040 image=/tmp/flash-sass-issue11-f6c54db-gpu/kern/die.cubin

@@ -1,1 +1,0 @@
-PASS_SYNTHETIC_CAPTURE_IO: 92 assertions; dense/no-readback, sparse, pool/K detiling, full vocabulary, per-die IDs, failure closure and no overwrites

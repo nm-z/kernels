@@ -1,4 +1,0 @@
-2026-10-18T06:25:46Z
-regular empty file 5895 0 /tmp/flash-sass-engine-validation.lock
-1179962 flock           FLOCK WRITE* /tmp/flash-sass-engine-validation.lock
-1179365 ruby            FLOCK WRITE  /tmp/flash-sass-engine-validation.lock

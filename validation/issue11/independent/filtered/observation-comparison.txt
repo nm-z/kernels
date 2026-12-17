@@ -1,1 +1,0 @@
-4 full vocabulary rows are byte-identical with all-row versus selected-row observation

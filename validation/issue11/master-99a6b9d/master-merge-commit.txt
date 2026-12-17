@@ -1,8 +1,0 @@
-commit 99a6b9de4bacda71545f5dd476bb8a4eae3e574f
-Merge: 12ebb26 adf0fa0
-Author:     Nathaniel Phelps <natezmcpherson@gmail.com>
-AuthorDate: Sat Oct 17 23:41:55 2026 -0700
-Commit:     Nathaniel Phelps <natezmcpherson@gmail.com>
-CommitDate: Sat Oct 17 23:41:55 2026 -0700
-
-    Merge master while preserving QSA capture and validation interfaces

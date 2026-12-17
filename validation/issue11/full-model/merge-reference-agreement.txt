@@ -1,1 +1,0 @@
-MATCH: 440 capture files are byte-identical after the shared-branch integration; only capture_info.json run metadata is excluded.

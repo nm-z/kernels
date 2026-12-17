@@ -1,2 +1,0 @@
-/home/nate/models/flash-next-q20/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf 37623740192 1791929678 1791929685 86554263
-/home/nate/models/flash-next-q20/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf 28800138432 1791929645 1791929685 86554261

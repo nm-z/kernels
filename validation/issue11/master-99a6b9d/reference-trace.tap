@@ -1,3 +1,0 @@
-QSA reference trace row 0 layer 3 missing role bits 0xfd
-QSA reference trace row 3 layer 3 missing role bits 0xff
-PASS: 156 synthetic trace checks; no checkpoint or GPU execution

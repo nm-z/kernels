@@ -1,6 +1,0 @@
-2026-10-18T06:55:11Z
-/tmp/flash-sass-issue11-f6c54db-evidence/queue-start.txt: 2026-10-18T06:54:36Z
-/tmp/flash-sass-issue11-f6c54db-evidence/gate/wait.log: QUEUED attempt=1 elapsed=0 wait_remaining=600
-/tmp/flash-sass-issue11-f6c54db-evidence/gate/status.txt: RUNNING
-/tmp/flash-sass-issue11-f6c54db-evidence/gate/run.stdout: generated/index-and-sparse-262000: PASS (exit 0)
-generated/index-and-sparse-262001: PASS (exit 0)

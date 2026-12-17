@@ -1,8 +1,0 @@
-commit c363177e0c80787242346a9c88be14c764a28179
-Merge: 99a6b9d 151af5c
-Author:     Nathaniel Phelps <natezmcpherson@gmail.com>
-AuthorDate: Sat Oct 17 23:45:41 2026 -0700
-Commit:     Nathaniel Phelps <natezmcpherson@gmail.com>
-CommitDate: Sat Oct 17 23:45:41 2026 -0700
-
-    Merge remote-tracking branch 'origin/test/qsa-external-oracle' into work/issue11-logits-diag-20261018

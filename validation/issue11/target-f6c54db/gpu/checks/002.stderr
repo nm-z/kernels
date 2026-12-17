@@ -1,2 +1,0 @@
-FAIL: local byte parity negative control one ULP at byte 0: 00 != 01
-FAIL: local byte parity negative control signed zero at byte 3: 00 != 80

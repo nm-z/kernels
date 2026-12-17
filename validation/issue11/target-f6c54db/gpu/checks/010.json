@@ -1,1 +1,0 @@
-{"type":"frozen_BF16_boundary","length":20,"metrics":[{"name":"BF16_norm_independent_vs_HF","max_abs":0,"max_relative":0,"rms":0,"normalized_rms":0,"enforced":true,"pass":true}],"failures":0,"status":"PASS_NATIVE","candidate_backend":"CPU_SCALAR","local_parity_checks":0,"local_parity_failures":0,"gpu_launches":0,"gpu_executed":false,"checkpoint_conformance":false}

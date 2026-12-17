@@ -1,3 +1,0 @@
-tested_component_source=ca4a47699b87e5214e3b20aa4f84ec0754da8ccf
-merged_source=12ebb26f0f83ad1c1331862f160d2fb633b6d896
-Unchanged tested component/kernel/program inputs; new engine capture code remains separately unvalidated on target.

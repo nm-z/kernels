@@ -1,3 +1,0 @@
-MATCH: complete four-token input prefix and every logit byte at selected positions 0 and 3
-5feb16d5c7af5d80f1338341b8a2f77f7cff681cc69aa7a0dd01f15c3199a7b4  /home/nate/codex/flash-pr31-evidence-20261018/full-model-peer-agreement/selected-logits.f32
-5feb16d5c7af5d80f1338341b8a2f77f7cff681cc69aa7a0dd01f15c3199a7b4  /home/nate/codex/flash-pr31-evidence-20261018/full-model-native-trial1/capture/logits.f32

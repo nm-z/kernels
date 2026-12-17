@@ -1,1 +1,0 @@
-PASS_SYNTHETIC_CAPTURE_PLAN: 90 cases, 2250 descriptors, 1320 expected pointer rewrites; operations/barriers/masks/exchange order unchanged
