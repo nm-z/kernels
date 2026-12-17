@@ -63,17 +63,18 @@ type toolInfo struct {
 
 // prepared is a request translated to what the template and the run need.
 type prepared struct {
-	model    string
-	stream   bool
-	effort   string
-	want     string            // a shim run: the model of the provider the request asked for (SERVICE/MODEL)
-	metadata map[string]string // the request's client_metadata (its string entries): a shim run's metadata
-	messages []chatMsg         // system first (all system and developer text folded into it)
-	tools    []any
-	toolInfo map[string]*toolInfo
-	images   []imageData
-	compact  bool // the input ended in compaction_trigger: the answer is a summary of the conversation
-	chat     bool // the request came in as /v1/chat/completions: the answer goes out as chat completion chunks
+	model          string
+	stream         bool
+	effort         string
+	want           string            // a shim run: the model of the provider the request asked for (SERVICE/MODEL)
+	metadata       map[string]string // the request's client_metadata (its string entries): a shim run's metadata
+	messages       []chatMsg         // system first (all system and developer text folded into it)
+	tools          []any
+	toolInfo       map[string]*toolInfo
+	images         []imageData
+	compact        bool // the input ended in compaction_trigger: the answer is a summary of the conversation
+	chat           bool // the request came in as /v1/chat/completions: the answer goes out as chat completion chunks
+	returnProgress bool // request empty-choice prompt progress chunks on an engine chat stream
 }
 
 // chatFn / chatTool are the OpenAI chat tool shape, with a stable field order (it is part of the prompt).
