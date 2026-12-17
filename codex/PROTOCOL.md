@@ -167,6 +167,36 @@ mux records it and streams it as `service.event` (`service`, `event`, `data`) on
 something waiting on a service subscribes to these (and to `service.state`, which says when it is up) instead of
 reading its log.
 
+### Request power measurements
+
+An instrumented engine emits `dpm` with the mux run ID in `data.run` and
+ordered arrays `dies` (PCI identifiers), `force` (read back from
+`power_dpm_force_performance_level`) and `sclk` (active graphics clock
+state numbers). Keep the die order fixed for a run. Read failures go in
+`data.error`. The phases in `data.phase` are
+
+- `before` before changing clocks
+- `launch` immediately before the first kernel submission
+- `running` after submission and periodically until synchronization
+- `after` once all dies return to idle or the settling interval expires
+
+For Qwen3.8-27B set `KERNEL_DPM_TRACE=1` in the engine environment.
+From the repository root on a machine with the patched Codex CLI,
+Konsole, kwin-mcp, Tesseract, bubblewrap and a Codex model catalog, run
+
+```sh
+go run test/dpm.go -model qwen3.8-27b -dies 4 -out "$HOME/Scratchpad/dpm-complete"
+go run test/dpm.go -model qwen3.8-27b -dies 4 -cancel -out "$HOME/Scratchpad/dpm-cancel"
+```
+
+Use a fresh directory for each run. The default mux origin is
+`http://127.0.0.1:18100`. Select a different local mux with `-mux`.
+The observer uses a private KWin session with its viewer closed. It
+matches the response ID to the run and checks the on-screen progress
+numbers against that response's stream. Missing instrumentation fails
+the check. The output contains three screenshots, the OCR transcript and
+the run's measurements. The observer stops after 230 seconds.
+
 ## Clients ↔ mux (HTTP)
 
 | request | answer |

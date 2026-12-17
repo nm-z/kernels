@@ -1740,7 +1740,7 @@ end
 # position into lg, a die\x27s vocabulary rows). Returns each request\x27s tokens, each die\x27s (instruction, idle, wall)
 # seconds, and the prefill and decode seconds (die 0\x27s clock).
 # (ctl: zero the progress and cancel words 12 .. 15 too; chat zeroes them itself, before it can see an EOF)
-function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1, -1), ctl = true)
+function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1, -1), ctl = true, audit = nothing)
     dies = PE.dies; npos = mode == 1 ? min(PE.npos, NSCORE) : PE.npos; nr = length(reqs)
     1 <= nr <= NR || error("$nr requests: at most $NR at once")
     mc = minimum(s[1].maxctx for s in sts)
@@ -1758,37 +1758,60 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
     # every die its own 17 units
     R = PE.K[1].R; b0 = zeros(UInt32, 64); b0[4] = NLRUN[]; bs = BALST[]
     bs !== nothing && bs[1] == R ? (b0[BWD+1:BWD+NBW] = bs[2]) : (b0[BWD+1:BWD+8] .= R)
-    DPMLOCK[] && dpm!(dies, "high")                       # the clocks up for the request (the dies can't tell it's coming)
-    accts = Vector{UInt64}[]; ibs = ROCVector{Int32}[]   # accts: host views of fine-grained device memory (the kernels write them, liveidle reads them in place)
-    for d in 1:ND
-        AMDGPU.device!(dies[d].dev); K = PE.K[d]
-        fp = Ref{Ptr{Cvoid}}(); AMDGPU.HIP.hipExtMallocWithFlags(fp, 8 * (3 + 2nphase), AMDGPU.HIP.hipDeviceMallocFinegrained)
-        ah = unsafe_wrap(Array, Ptr{UInt64}(fp[]), 3 + 2nphase); fill!(ah, 0); ah[1] = typemax(UInt64); ah[4:2:end] .= typemax(UInt64); push!(accts, ah); a = pointer(ah)
-        up!(K.bar, b0); up!(K.rq, rq)
-        for r in 1:nr; fill!(sts[r][d].S, 0.0f0); fill!(sts[r][d].ring, 0.0f0); end   # a request starts from zero state
-        up!(K.sl, Int64[addr(getfield(sts[r][d], f)) for r in 1:nr for f in (:S, :ring, :kc, :vc, :S2, :ring2)]); up!(K.nem, zeros(Int32, NR))
-        ib = dev(inp); push!(ibs, ib)
-        A = kargs(PE.K, PE.hx, d, mc, a, ib, nr, mode, PE.nwg, lgs === nothing ? nothing : lgs[d], npos, rid; stops)
-        @roc groupsize = 256 gridsize = PE.nwg maxthreads = 256 waves_per_eu = KWPE[] k_req!(A)
-    end
-    lock(() -> (LIVE[] = (accts = accts, dies = dies, n = 3 + 2nphase)), LIVELK)   # (liveidle reads them while the kernels run)
-    for d in 1:ND; AMDGPU.device!(dies[d].dev); AMDGPU.synchronize(); end
-    lock(() -> (LIVE[] = nothing), LIVELK)
-    res = NTuple{3,Float64}[]; tpre = 0.0; tdec = 0.0
-    for d in 1:ND
-        AMDGPU.device!(dies[d].dev); AMDGPU.synchronize()
-        hz = PE.hz; ah = copy(accts[d]); wall = (ah[2] - ah[1]) / hz; iv = Tuple{Float64,Float64}[]
-        ah[3] == 0 && (ah[3] = ah[2])                     # (cancelled during the prefill)
-        d == 1 && (tpre = (ah[3] - ah[1]) / hz; tdec = (ah[2] - ah[3]) / hz; LASTACCT[] = ah); ACCTS[][d] = ah
-        for s in 0:nphase-1
-            b = ah[4+2s]; e = ah[5+2s]; b == typemax(UInt64) && continue
-            push!(iv, ((b - ah[1]) / hz, (e - ah[1]) / hz))
-        end
-        ins = union_len(iv)                                # the phases overlap (an exchange writes while it reads)
-        push!(res, (ins, wall - ins, wall))
-        AMDGPU.HIP.hipFree(pointer(accts[d])); AMDGPU.unsafe_free!(ibs[d])
-    end
-    DPMLOCK[] && dpm!(dies, "auto")                       # and back down while the model waits
+	locked = DPMLOCK[]
+	dpm_sample(dies, audit, "before")
+	local res, tpre, tdec
+	observer = nothing
+	finished = audit === nothing ? nothing : Threads.Atomic{Bool}(false)
+	try
+		locked && dpm!(dies, "high")
+		accts = Vector{UInt64}[]; ibs = ROCVector{Int32}[]   # accts: host views of fine-grained device memory (the kernels write them, liveidle reads them in place)
+		for d in 1:ND
+			AMDGPU.device!(dies[d].dev); K = PE.K[d]
+			fp = Ref{Ptr{Cvoid}}(); AMDGPU.HIP.hipExtMallocWithFlags(fp, 8 * (3 + 2nphase), AMDGPU.HIP.hipDeviceMallocFinegrained)
+			ah = unsafe_wrap(Array, Ptr{UInt64}(fp[]), 3 + 2nphase); fill!(ah, 0); ah[1] = typemax(UInt64); ah[4:2:end] .= typemax(UInt64); push!(accts, ah); a = pointer(ah)
+			up!(K.bar, b0); up!(K.rq, rq)
+			for r in 1:nr; fill!(sts[r][d].S, 0.0f0); fill!(sts[r][d].ring, 0.0f0); end   # a request starts from zero state
+			up!(K.sl, Int64[addr(getfield(sts[r][d], f)) for r in 1:nr for f in (:S, :ring, :kc, :vc, :S2, :ring2)]); up!(K.nem, zeros(Int32, NR))
+			ib = dev(inp); push!(ibs, ib)
+			A = kargs(PE.K, PE.hx, d, mc, a, ib, nr, mode, PE.nwg, lgs === nothing ? nothing : lgs[d], npos, rid; stops)
+			d == 1 && dpm_sample(dies, audit, "launch")
+			@roc groupsize = 256 gridsize = PE.nwg maxthreads = 256 waves_per_eu = KWPE[] k_req!(A)
+		end
+		lock(() -> (LIVE[] = (accts = accts, dies = dies, n = 3 + 2nphase)), LIVELK)   # (liveidle reads them while the kernels run)
+		if audit !== nothing
+			dpm_sample(dies, audit, "running")
+			observer = Threads.@spawn while !finished[]
+				sleep(0.2)
+				finished[] || dpm_sample(dies, audit, "running")
+			end
+		end
+		for d in 1:ND; AMDGPU.device!(dies[d].dev); AMDGPU.synchronize(); end
+		lock(() -> (LIVE[] = nothing), LIVELK)
+		res = NTuple{3,Float64}[]; tpre = 0.0; tdec = 0.0
+		for d in 1:ND
+			AMDGPU.device!(dies[d].dev); AMDGPU.synchronize()
+			hz = PE.hz; ah = copy(accts[d]); wall = (ah[2] - ah[1]) / hz; iv = Tuple{Float64,Float64}[]
+			ah[3] == 0 && (ah[3] = ah[2])                     # (cancelled during the prefill)
+			d == 1 && (tpre = (ah[3] - ah[1]) / hz; tdec = (ah[2] - ah[3]) / hz; LASTACCT[] = ah); ACCTS[][d] = ah
+			for s in 0:nphase-1
+				b = ah[4+2s]; e = ah[5+2s]; b == typemax(UInt64) && continue
+				push!(iv, ((b - ah[1]) / hz, (e - ah[1]) / hz))
+			end
+			ins = union_len(iv)                                # the phases overlap (an exchange writes while it reads)
+			push!(res, (ins, wall - ins, wall))
+			AMDGPU.HIP.hipFree(pointer(accts[d])); AMDGPU.unsafe_free!(ibs[d])
+		end
+	finally
+		finished === nothing || (finished[] = true)
+		lock(() -> (LIVE[] = nothing), LIVELK)
+		try
+			observer === nothing || wait(observer)
+		finally
+			locked && dpm!(dies, "auto")
+		end
+		dpm_sample(dies, audit, "after")
+	end
     ab = [(AMDGPU.device!(D.dev); Array(K.bar)[3]) for (D, K) in zip(dies, PE.K)]
     AMDGPU.device!(dies[1].dev); bh = Array(PE.K[1].bar); ACC[] = (Int(bh[17]), Int(bh[18]))
     any(!=(0), ab) && (error("persistent kernel aborted (a wait passed 10 s): $ab"))
@@ -1848,6 +1871,34 @@ liveidle_state() = (k = zeros(Int, ND), cb = zeros(UInt64, ND), ce = zeros(UInt6
 # on sentry, a udev rule): forced high for a request's dispatch, auto between requests (300 MHz, about 26 W a die)
 dpmfile(D::Die) = (b = AMDGPU.HIP.properties(D.dev).pciBusID; "/sys/bus/pci/devices/0000:" * string(b, base = 16, pad = 2) * ":00.0/power_dpm_force_performance_level")
 dpm!(dies, lv) = foreach(D -> try write(dpmfile(D), lv) catch end, dies)
+
+# Optional measurements for test/dpm.go. Read back every die, including failed writes.
+function dpm_sample(dies, run, phase)
+	run === nothing && return
+	try
+		paths = dpmfile.(dies)
+		names = basename.(dirname.(paths))
+		function snapshot()
+			force = map(p -> strip(read(p, String)), paths)
+			clock = map(paths) do p
+				m = match(r"(?m)^\s*(\d+):[^\n]*\*", read(joinpath(dirname(p), "pp_dpm_sclk"), String))
+				m === nothing ? -1 : parse(Int, m[1])
+			end
+			force, clock
+		end
+		force, clock = snapshot()
+		if phase == "after"
+			deadline = time_ns() + 5_000_000_000
+			while (!all(==("auto"), force) || !all(iszero, clock)) && time_ns() < deadline
+				sleep(0.1)
+				force, clock = snapshot()
+			end
+		end
+		Mux.emit("dpm", :run => run, :phase => phase, :dies => names, :force => force, :sclk => clock)
+	catch e
+		Mux.emit("dpm", :run => run, :phase => phase, :error => sprint(showerror, e))
+	end
+end
 if !isdefined(Main, :DPMLOCK)
     const DPMLOCK = Ref(true)                              # dpm on | off
 end
@@ -1969,7 +2020,8 @@ function run!(r)
     for i in 1:nnew; unsafe_store!(outp, Int32(-1), i); end
     hw(i) = Ptr{UInt32}(PE.hx.c + PE.hx.out + 4i)         # host words: 13 cancel, 14 the prompt positions run
     for i in 12:15; unsafe_store!(hw(i), UInt32(0)); end
-    job = Threads.@spawn request!(PE, [(ids, nnew)], SLOTS[][1:1], 0; stops, ctl = false)
+	audit = get(ENV, "KERNEL_DPM_TRACE", "") == "1" ? r.id : nothing
+	job = Threads.@spawn request!(PE, [(ids, nnew)], SLOTS[][1:1], 0; stops, ctl = false, audit)
     n = 0; stopped = false
     function pump()
         new = Int[]
