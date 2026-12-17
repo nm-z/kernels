@@ -157,6 +157,7 @@ reading its log.
 | `POST /v1/responses` | the OpenAI Responses API, streamed (SSE); engine and shim services |
 | `POST /v1/chat/completions`, `GET /props` | the llama.cpp-compatible face for web chat, below |
 | `POST /v1/embeddings` | the OpenAI embeddings API; embed services |
+| `GET /health?model=NAME` | 200 when NAME accepts requests, 503 when disconnected or stopping, 404 for unknown models. Without a model, all enabled embedding services must be ready. A server with no embedding services reports liveness. |
 | `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","vision","state"}]}` |
 | `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models` |
 | `GET /v1/capacity` | each shim's `source, state, remaining, reset_time, tokens_served_today`; absent provider facts are empty strings |
