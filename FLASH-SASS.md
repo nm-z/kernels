@@ -106,3 +106,19 @@ failed the declared limits. Maximum absolute error was 1.808 against 0.10
 and normalized RMS was 0.0928 against 0.01. The reference used the same
 quantized model. Its [capture provenance](https://github.com/nm-z/kernels/blob/77e0c2a/validation/issue11/independent/README.md)
 does not establish original-checkpoint equivalence.
+
+## Checking the 512-block boundary
+
+The [layer 3 fixture](https://github.com/nm-z/kernels/tree/767c351/validation/issue22/review-20261021-original-layer3/indexer-cutoff-n2053)
+uses original BF16 indexer weights and synthetic hidden vectors. Its 2,053
+positions form 513 complete blocks and one trailing token. Both the capture
+and the independent FP64 replay exclude block 364 and keep token 2052.
+Compare the sets of selected IDs, since one file stores them in block order
+and the other in score order.
+
+To replay the frozen inputs from revision `767c351`, build `make -C kern qsa_quality`
+and pass `--replay CAPTURE_DIR 2053 2053 512 1e-6 OUTPUT_JSON`. Use the
+fixture's `indexer-capture` directory and a new output filename. The reference
+ID stream has SHA-256 `34e5dd03799e0bcb44d6495d1f95f1cd31e7a57295d1154131a4ef694de63153`.
+This check isolates the indexer. The [full-model protocol](https://github.com/nm-z/kernels/blob/767c351/MODEL_QUALITY.md)
+also needs teacher-forced logits and held-out inputs.
