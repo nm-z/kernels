@@ -174,6 +174,13 @@ service keeps its 300-second default. `FLASHD_REQUEST_MAX_S` overrides either
 default. Set it to `0` to disable the deadline. Archy's text-only deployment
 uses the [1,800-second override](ops/systemd-user/flashd.request-limit.conf).
 
+`flashd` can listen while the engine is down. An unavailable engine gives
+an empty list at `/v1/models` and HTTP 503 with `Retry-After` on `/health`,
+`/props` and chat completions. The next request reads the engine limits
+from the socket once it is ready. A replacement socket or an exited peer
+invalidates the cached limits. Setting `FLASHD_EXPECT_CORE_PID` still
+requires a matching engine at startup.
+
 Streaming requests with `return_progress: true` receive a `prompt_progress`
 object in a chunk with empty `choices` when the engine reports a prefill
 round. The counts cover prompt positions, including positions restored

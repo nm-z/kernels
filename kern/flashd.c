@@ -37,6 +37,7 @@
 #include <sys/un.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -44,7 +45,9 @@
 static tok_vocab *V;
 static jinja *TPL;
 static const char *SOCK, *NAME = "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-sass";
-static int POSITIONS = 2048, THINK_DEFAULT = 1;
+static int THINK_DEFAULT = 1;
+static __thread int POSITIONS;
+static __thread unsigned IMG_ROWS;
 enum { FLASHD_TEXT_REQUEST_MAX_S = 300, FLASHD_VISION_REQUEST_MAX_S = 2400 };
 static int request_max_seconds(const char *configured, int vision_enabled) {
     if (configured) return atoi(configured);
@@ -320,6 +323,67 @@ static int engine_line(int fd,engine_reader *r,char *line,size_t cap,double dead
     }
 }
 
+/* The engine has a separate lifetime. Keep one coherent info snapshot per
+   HTTP worker, refreshing it on a socket replacement or peer exit. */
+static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct stat info_socket;
+static int info_peer = -1, info_context;
+static double info_failed;
+static unsigned info_images;
+static int same_socket(const struct stat *a, const struct stat *b) {
+	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+		a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+static int engine_ready(void) {
+	struct stat path, after;
+	double start = http_clock_ms();
+	pthread_mutex_lock(&info_lock);
+	/* Requests waiting for one failed handshake share that failure. A new
+	   request can try again immediately, with no background reconnect loop. */
+	if (info_failed > start || stat(SOCK, &path) || !S_ISSOCK(path.st_mode)) {
+		pthread_mutex_unlock(&info_lock);
+		return 0;
+	}
+	struct pollfd peer = { .fd = info_peer, .events = POLLIN };
+	if (info_peer >= 0 && same_socket(&path, &info_socket) && poll(&peer, 1, 0) == 0) {
+		POSITIONS = info_context;
+		IMG_ROWS = info_images;
+		pthread_mutex_unlock(&info_lock);
+		return 1;
+	}
+	if (info_peer >= 0) { close(info_peer); info_peer = -1; }
+	double saved = request_deadline;
+	double until = start + 2000;
+	if (!saved || until < saved) request_deadline = until;
+	FILE *out = NULL, *in = engine_open(&out);
+	int ok = 0, context = 0;
+	unsigned images = 0;
+	if (in) {
+		struct ucred cred;
+		socklen_t n = sizeof cred;
+		engine_reader reader = {0};
+		char line[128];
+		if (!getsockopt(fileno(in), SOL_SOCKET, SO_PEERCRED, &cred, &n) &&
+		    n == sizeof cred && !wr(fileno(out), "info\n", 5) &&
+		    engine_line(fileno(in), &reader, line, sizeof line, request_deadline) == 1 &&
+		    sscanf(line, "info %d %u", &context, &images) >= 1 && context > 0 &&
+		    !stat(SOCK, &after) && same_socket(&path, &after)) {
+			/* A kernel without pidfd support simply refreshes on each request. */
+			info_peer = (int)syscall(SYS_pidfd_open, cred.pid, 0);
+			info_socket = path;
+			POSITIONS = info_context = context;
+			IMG_ROWS = info_images = images;
+			ok = 1;
+		}
+		fclose(in);
+		fclose(out);
+	}
+	request_deadline = saved;
+	if (!ok) info_failed = http_clock_ms();
+	pthread_mutex_unlock(&info_lock);
+	return ok;
+}
+
 /* ---- one reply being decoded ---- */
 typedef struct {
 	int fd, stream, in_think, gone, started_content, started_reasoning;
@@ -379,7 +443,6 @@ static void on_token(gen *g, uint32_t id) {
 static const char *VIS_SOCK;               /* FLASHVIS_SOCK: the encoder; NULL: no images */
 static char IMGDIR[200] = "/var/tmp/flash-img";
 static int ID_IMGPAD = -1;
-static unsigned IMG_ROWS = 0;              /* image tokens one response can hold (the engine's FLASH_MAXIMG), from `info` */
 static int b64val(int c) { return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1; }
 /* base64 (standard or URL alphabet, padding optional) -> bytes; returns the length or -1 */
 static long b64decode(const char *s, size_t n, unsigned char *out) {
@@ -612,7 +675,7 @@ static void chat(int fd, const char *body, size_t bn, double request_start_ms) {
 	if (!in) {
         int expired = deadline_expired(deadline) || errno == ETIMEDOUT;
         queue_leave(); free(ids); free(prompt); arena_free(a);
-        if (expired) timed_out(fd, stream, hdr); else admitted_error(fd, hdr, 500, "the engine is not running");
+        if (expired) timed_out(fd, stream, hdr); else admitted_error(fd, hdr, 503, "the engine is not running");
         return;
     }
     /* stdio can block indefinitely while flushing a large prompt to a core
@@ -847,20 +910,30 @@ static void *serve(void *arg) {
 	body[have] = 0;
 	char method[16] = "", path[256] = ""; sscanf(req, "%15s %255s", method, path);
 	char *q = strchr(path, '?'); if (q) *q = 0;
-	if (!strcmp(method, "GET") && !strcmp(path, "/health")) reply(fd, 200, "application/json", "{\"status\":\"ok\"}", 15);
+	int models = !strcmp(method, "GET") && !strcmp(path, "/v1/models");
+	int health = !strcmp(method, "GET") && !strcmp(path, "/health");
+	int props = !strcmp(method, "GET") && !strcmp(path, "/props");
+	int completion = !strcmp(method, "POST") && !strcmp(path, "/v1/chat/completions");
+	if ((models || health || props || completion) && !engine_ready()) {
+		const char empty[] = "{\"object\":\"list\",\"data\":[]}";
+		if (deadline_expired(request_deadline)) timed_out(fd, 0, 0);
+		else if (models) reply(fd, 200, "application/json", empty, sizeof empty - 1);
+		else busy(fd, "the engine is not ready", 2);
+	}
+	else if (health) reply(fd, 200, "application/json", "{\"status\":\"ok\"}", 15);
 	else if (!strcmp(method, "GET") && !strcmp(path, "/queue")) {
 		char q[96]; pthread_mutex_lock(&QM); int k = snprintf(q, sizeof q, "{\"running\":%d,\"waiting\":%d,\"max\":%d}", QBUSY, QLEN, QMAX); pthread_mutex_unlock(&QM);
 		reply(fd, 200, "application/json", q, (size_t)k);
 	}
-	else if (!strcmp(method, "GET") && !strcmp(path, "/v1/models")) {
+	else if (models) {
 		sbuf b = {0}; sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":"); sb_json_str(&b, NAME, strlen(NAME)); sb_puts(&b, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"flashd\"}]}");
 		reply(fd, 200, "application/json", b.s, b.n); sb_free(&b);
-	} else if (!strcmp(method, "GET") && !strcmp(path, "/props")) {
+	} else if (props) {
 		sbuf b = {0}; const char *t = tok_template(V);
 		sb_printf(&b, "{\"default_generation_settings\":{\"n_ctx\":%d,\"temperature\":%g,\"top_k\":%d,\"top_p\":%g,\"presence_penalty\":0.0,\"repeat_penalty\":1.0,\"max_reasoning_tokens\":%ld,\"max_answer_tokens\":%ld},\"modalities\":{\"vision\":%s},\"model_alias\":", POSITIONS, DEF_TEMP, DEF_TOPK, DEF_TOPP, REASONING_MAX, ANSWER_MAX, VIS_SOCK ? "true" : "false"); sb_json_str(&b, NAME, strlen(NAME));
 		sb_puts(&b, ",\"chat_template\":"); sb_json_str(&b, t ? t : "", t ? strlen(t) : 0); sb_putc(&b, '}');
 		reply(fd, 200, "application/json", b.s, b.n); sb_free(&b);
-	} else if (!strcmp(method, "POST") && !strcmp(path, "/v1/chat/completions")) chat(fd, body, have, request_start_ms);
+	} else if (completion) chat(fd, body, have, request_start_ms);
 	else error(fd, 404, "not found");
 	free(body); free(req); close(fd);
 	return NULL;
@@ -889,18 +962,17 @@ int main(int argc, char **argv) {
 	int e = tok_find(V, "<|im_end|>"), te = tok_find(V, "</think>");
 	if (e < 0) { fprintf(stderr, "no <|im_end|> token\n"); return 1; }
 	ID_END = (uint32_t)e; ID_THINK_END = te < 0 ? 0xffffffffu : (uint32_t)te;
-	FILE *out = NULL, *in = engine_open(&out);
-	if (!in) { fprintf(stderr, "cannot reach the engine at %s\n", SOCK); return 1; }
-	fprintf(out, "info\n"); fflush(out);
-	char line[128]; if (fgets(line, sizeof line, in) && sscanf(line, "info %d %u", &POSITIONS, &IMG_ROWS) >= 1) {} else { fprintf(stderr, "engine did not answer info\n"); return 1; }
-	fclose(in); fclose(out);
+	if (getenv("FLASHD_EXPECT_CORE_PID") && !engine_ready()) {
+		fprintf(stderr, "cannot verify the pinned engine at %s\n", SOCK);
+		return 1;
+	}
 
 	char host[128]; int port;
 	if (sscanf(argv[3], "%127[^:]:%d", host, &port) != 2) { fprintf(stderr, "listen address must be host:port\n"); return 2; }
 	int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) }; inet_pton(AF_INET, host, &sa.sin_addr);
 	if (bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 64)) { perror(argv[3]); return 1; }
-	fprintf(stderr, "flashd: %s, %d positions, sampling defaults from the GGUF: temp %g top_k %d top_p %g%s, listening on %s\n", NAME, POSITIONS, DEF_TEMP, DEF_TOPK, DEF_TOPP, DEF_TEMP > 0 ? "" : " (greedy)", argv[3]);
+	fprintf(stderr, "flashd: %s, engine %s, sampling defaults from the GGUF: temp %g top_k %d top_p %g%s, listening on %s\n", NAME, SOCK, DEF_TEMP, DEF_TOPK, DEF_TOPP, DEF_TEMP > 0 ? "" : " (greedy)", argv[3]);
 	for (;;) {
 		int c = accept(ls, NULL, NULL); if (c < 0) { if (errno != EINTR) perror("accept"); continue; }
 		pthread_t th; if (pthread_create(&th, NULL, serve, (void *)(long)c)) { close(c); continue; }
