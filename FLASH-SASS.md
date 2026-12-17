@@ -173,3 +173,17 @@ the largest phase sum fell from 9.0819 to 8.4960 ms/token. Every candidate
 sample exceeded 4 ms. Short-context decode averaged 36.32 tokens/s against
 the 38 tokens/s requirement. The performance gates failed, so the candidate
 is preserved for reference only.
+
+## Decode candidates
+
+The [comparison helper](https://github.com/nm-z/kernels/blob/ebddd59/validation/issue82/decode_ab.c)
+accepts different cubin paths for two runs against the same library.
+It checks the socket peer and restores the previous image. Its
+`--test-connect` option checks the timeout on a private socket.
+
+[The recorded comparison](https://github.com/nm-z/kernels/pull/118)
+of overlapping PLE and MoE work yielded 40.20 tokens/s against 39.99 after
+restoring the baseline. Changing the activation load policy instead yielded
+38.91 against 40.33 and was reverted. The
+[72-attempt record](https://github.com/nm-z/kernels/blob/00e0981/validation/astra-2026-10-21/RUNS.md)
+retains the unsuccessful paths and their measurement conditions.
