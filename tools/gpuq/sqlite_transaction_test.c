@@ -212,7 +212,7 @@ static void write_immediate_document(const char *path, int ready_fd, int release
     if (read_byte(release_fd) != 'C') {
         child_fail("wait for immediate transaction release", SQLITE_ERROR, db);
     }
-    if (insert_document(db) != SQLITE_OK) {
+    if (insert_document(db) != SQLITE_DONE) {
         child_fail("insert document in immediate transaction", sqlite3_errcode(db), db);
     }
     exec_sql(db, "COMMIT;", "commit immediate document transaction");
