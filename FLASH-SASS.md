@@ -20,3 +20,23 @@ inside that directory. The one-CTA and sixteen-CTA spot checks added 17.14%
 and 20.86% respectively to steady delivery time. Both layouts reproduced the
 ordinary image's output tokens. The [lifecycle index](https://github.com/nm-z/kernels/blob/dbd465d/validation/issue13/schema2-c250e88/reconciliation-lifecycle-current/index.json)
 distinguishes the eight trace-producing cases from two rejected inputs.
+
+## Readiness across tokens and reloads
+
+The [router](https://github.com/nm-z/kernels/blob/00e0981/kern/phase/router.lua#L26-L32)
+and [shared expert](https://github.com/nm-z/kernels/blob/00e0981/kern/phase/shared.lua#L28-L34)
+both multiply the token number by 98 with full-width shifts and additions.
+The [phase plan](https://github.com/nm-z/kernels/blob/00e0981/kern/phase/plan.h#L229)
+puts router layers in slots 1–48 and shared layers in 50–97. A stride of 49
+let a shared completion satisfy the following token's router wait.
+
+The [PLE table](https://github.com/nm-z/kernels/blob/00e0981/kern/engine.c#L1075-L1085)
+outlives a library reload. Before launching readers, the host counts collisions,
+clears the ready words from the resume position to the end and issues a release
+fence. A fresh request ID alone could match the previous library's first request.
+
+The [v39 comparisons](https://github.com/nm-z/kernels/blob/00e0981/validation/astra-2026-10-21/exchange-determinism/completion-audit.md)
+cover the combined repairs. The [per-die trace](https://github.com/nm-z/kernels/blob/00e0981/validation/astra-2026-10-21/exchange-determinism/v39-exchanges/exchange-summary.md)
+separates producer skew from publication and polling. Replicating eight stages
+cut peer acquires from 354 to 338 per token per die, but throughput fell from
+31.49 to 30.16 tokens/s on the matched 64-input, 128-output run.
