@@ -1,3 +1,0 @@
-make: Entering directory '/home/nate/codex/flash-pr46-attention-20261018.LnH4Z4/source/kern'
-cc -std=gnu99 -O2 -ffp-contract=off -Wall -DFLASH_REV='"2284a214d3babea6df19510654203c65abfd6cce"' -o model_test model_test.c prog.c holdc.c ../ref/qsa.c ../ref/block.c ../ref/attn.c ../ref/ple.c ../ref/quant.c ../ref/gguf.c ../ref/fmath.c ../ref/hc.c ../ref/deltanet.c ../ref/router.c ../ref/split.c -I../ref -I/opt/cuda/include -lcuda -lm
-make: Leaving directory '/home/nate/codex/flash-pr46-attention-20261018.LnH4Z4/source/kern'

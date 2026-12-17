@@ -1,7 +1,0 @@
-2026-10-18T06:12:03Z
-archy
-Linux archy 6.18.39-1-lts-k80 #2 SMP PREEMPT_DYNAMIC Tue, 21 Jul 2026 00:09:28 +0000 x86_64 GNU/Linux
-source_revision=2284a214d3babea6df19510654203c65abfd6cce
-CUDA_VISIBLE_DEVICES=6
-CUDA_DEVICE_ORDER=PCI_BUS_ID
-command: /home/nate/codex/flash-pr46-attention-20261018.LnH4Z4/source/kern/qsa_attention_gpu 9 1 1\,4\,8\,9 /home/nate/codex/flash-pr46-attention-20261018.LnH4Z4/smoke-2284a21/capture 

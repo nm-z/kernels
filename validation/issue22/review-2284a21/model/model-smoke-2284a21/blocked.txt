@@ -1,1 +1,0 @@
-model harness exited 143; inspect model.stderr and gpu-before.txt

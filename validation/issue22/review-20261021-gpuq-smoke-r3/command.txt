@@ -1,7 +1,0 @@
-2026-10-21T07:18:43Z
-archy
-Linux archy 6.18.39-1-lts-k80 #2 SMP PREEMPT_DYNAMIC Tue, 21 Jul 2026 00:09:28 +0000 x86_64 GNU/Linux
-source_revision=6b52888d5fd354184a2af80671be2309c92f7f3f
-CUDA_VISIBLE_DEVICES=6
-CUDA_DEVICE_ORDER=PCI_BUS_ID
-command: /tmp/fs22-qsa-attn-6b52888-build-2644923/kern/qsa_attention_gpu 9 1 1\,4\,8\,9 /home/nate/.local/state/gpuq/staging/e2da7237-e204-4174-ad24-775c1d3f83a5/issue22-attention-smoke/capture 

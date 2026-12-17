@@ -1,1 +1,0 @@
-{"capture":"/tmp/tmp.RSeEQ4VI1O/t4-budget512-kv1-frozen","manifest_sha256":"42cbfc3cd6a56d1a3ac2a31bf0f4472704bc4a6f39a0e78a64aaf8451ac261ab","missing_provenance":["base_model.revision (immutable hash)","tokenizer.sha256","checkpoint.files"],"quality_validation":false}

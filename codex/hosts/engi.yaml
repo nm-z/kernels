@@ -1,0 +1,7 @@
+# Minimal Engi host for the ChatGPT web shim. The provider checkout owns
+# the command, browser settings, model selection and restart policy.
+listen: 127.0.0.1:18100
+socket: /run/user/1000/mux.sock
+services_dir: /home/nate/work/deploy-aimux-owned/config/mux/services
+services:
+  chatgpt: {up: true}

@@ -1,9 +1,0 @@
-{
-  "hostname": "engi",
-  "boot_id": "d42b112a-aedc-4dc4-9985-4a514d300317",
-  "pid": 3506001,
-  "pid_namespace": "pid:[4026531836]",
-  "mount_namespace": "mnt:[4026531832]",
-  "source_revision": "e82bbd2fef8d75b888efbf51eed7e078dffd3203",
-  "recorded_at": "2026-10-18T03:12:08Z"
-}
