@@ -1,0 +1,65 @@
+name: Push tests
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  mux:
+    name: Mux compaction and events
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: codex/go.mod
+          cache-dependency-path: codex/go.sum
+      - name: Exercise compaction and event replay
+        working-directory: codex
+        run: go test -count=1 -run '^(TestContextLengthExceeded|TestCompactionRoundTrip|TestCompactionRefusals|TestFitCompactionDropsOldestFirst|TestEventsDBRecordsAndReplays)$' ./mux
+
+  gpuq:
+    name: CUDA through GPUQ
+    if: github.repository == 'nm-z/kernels' && vars.GPUQ_RUNNER != ''
+    runs-on: [self-hosted, linux, x64, "${{ vars.GPUQ_RUNNER || 'gpuq' }}"]
+    timeout-minutes: 60
+    env:
+      LABEL: push-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: test/gpuq-cuda.c
+          sparse-checkout-cone-mode: false
+      - name: Build the CUDA program
+        run: |
+          cuda=${CUDA_HOME:-/opt/cuda}
+          cc -std=c11 -O2 -Wall -Wextra -I"$cuda/include" test/gpuq-cuda.c \
+            -L"$cuda/lib64/stubs" -lcuda -o "$RUNNER_TEMP/$LABEL"
+      - name: Submit to the remote queue
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote='codex/kernels-gpuq/'"$LABEL"
+          ssh -o BatchMode=yes archy 'mkdir -p -m 700 codex/kernels-gpuq'
+          scp -B "$RUNNER_TEMP/$LABEL" "archy:$remote"
+          ssh -o BatchMode=yes archy "chmod 700 '$remote' && gpuq run --name '$LABEL' --timeout 30 -- \"\$HOME/$remote\""
+      - name: Show the recorded failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          id=$(ssh -o BatchMode=yes archy "gpuq query \"SELECT id FROM jobs WHERE label='$LABEL' ORDER BY submitted_ns DESC LIMIT 1\"" | jq -r '.[0].id // empty')
+          if [[ "$id" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            ssh -o BatchMode=yes archy "gpuq logs '$id'"
+          fi
+      - name: Remove this run's binaries
+        if: always()
+        run: |
+          rm -f -- "$RUNNER_TEMP/$LABEL"
+          ssh -o BatchMode=yes archy "rm -f -- 'codex/kernels-gpuq/$LABEL'"

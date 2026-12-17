@@ -5,6 +5,20 @@ Use the installed `ssh archy gpuq` for GPU jobs. The old
 `tools/gpuq` tree predates the Julia engine and is no longer shipped.
 See the [Flash-SASS measurements](FLASH-SASS.md) to interpret recordings from that engine.
 
+## Push checks
+
+Pushes to `master` run the mux compaction and event replay cases on a
+GitHub runner. The CUDA job runs when the repository variable
+`GPUQ_RUNNER` names a dedicated Linux x64 runner label. Without that
+variable GitHub marks the GPU job skipped.
+
+The dispatcher needs a C compiler, CUDA headers and driver stubs under
+`CUDA_HOME` or `/opt/cuda`, jq, and noninteractive SSH access to Archy.
+Use an isolated runner with access limited to this job. The job copies
+one executable to Archy, submits it through `gpuq run` with a 30-second
+timeout, and removes it afterward. A passing run verifies all 64 output
+values. The queue label includes the commit, run ID and attempt number.
+
 ## Concurrent writers
 
 Inside a queued job, use `gpuq put LABEL` for documents and
