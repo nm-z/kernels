@@ -80,7 +80,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	data := make([]map[string]any, 0, len(s.order))
 	for _, e := range s.order {
 		in := e.Info()
-		if in.Kind == KindJob {
+		if in.Kind == KindJob || in.Withdrawn {
 			continue
 		}
 		m := map[string]any{"id": in.Name, "object": "model", "kind": in.Kind, "vision": in.Vision, "state": in.State}

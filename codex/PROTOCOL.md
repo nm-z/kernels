@@ -116,6 +116,12 @@ empty string when a provider does not expose one. Mux preserves these values wit
 aggregating them. It clears a shim's cached capacity when that shim disconnects or stops. A shim
 sends no periodic keep-alive for capacity.
 
+A shim can withdraw its offer with `{"op":"models","models":[]}`. Its service
+stays available for inspection in `/v1/services` with `withdrawn: true`, and
+`/v1/models` omits it until the next nonempty list. A shim that has never
+reported a list remains discoverable. Missing or null lists do not change
+the last offer.
+
 mux → shim: `run` with `id`, `messages` (chat form, system first), `tools`, `effort`, `images`, `model`
 (the one of the shim's `models` a request for `SERVICE/MODEL` named; null when the request named
 the service alone), `metadata` (the string entries of the request's `client_metadata`, `{}` when it
