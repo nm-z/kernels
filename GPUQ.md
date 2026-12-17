@@ -32,3 +32,13 @@ holds a private WAL writer for 18 seconds during a 22-second CPU job.
 To repeat it against a checkout of the recorder, compile with `-lsqlite3`
 and run `./lock_repro regression /absolute/path/to/gpuq.rb "$PWD/lock_repro"`.
 It provides its own database, queue and lock.
+
+## Rerun did not start
+
+Keep stderr from `ssh archy gpuq rerun JOB_ID`. If the history could not be
+opened, stderr carries the SQLite exception and path even when there is no
+new row. If admission succeeded, locate the new ID by its `replay_of` field
+in `gpuq jobs`. Inspect `gpuq job NEW_ID` and `gpuq logs NEW_ID` together.
+A staging rejection has a `runner_error` and no start time. When the owner
+vanishes before launch, a listing marks the run `abandoned` with a lifecycle
+entry. Neither outcome measures a kernel.
