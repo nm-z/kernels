@@ -506,9 +506,16 @@ static void chat(int fd, const char *body, size_t bn, double request_start_ms) {
 		for (int j = 0; j < tcs->l.n; j++) {
 			jv *f = jv_getz(tcs->l.a[j], "function"); if (!f || f->k != J_DICT) f = tcs->l.a[j];
 			jv *ar = jv_getz(f, "arguments"); const char *e2 = NULL;
-			if (!ar || ar->k != J_STR) continue;
-			jv *d = ar->s.n ? json_parse(a, ar->s.s, ar->s.n, &e2) : jv_new(a, J_DICT);
-			if (d && d->k == J_DICT) jv_set(a, f, "arguments", 9, d);
+			if (!ar || ar->k == J_DICT) continue;
+			jv *d = NULL;
+			if (ar->k == J_STR)
+				d = ar->s.n ? json_parse(a, ar->s.s, ar->s.n, &e2) : jv_new(a, J_DICT);
+			if (!d || d->k != J_DICT) {
+				error(fd, 400, "tool call arguments must be an object or a JSON string encoding one");
+				arena_free(a);
+				return;
+			}
+			jv_set(a, f, "arguments", 9, d);
 		}
 	}
 	jv *vars = jv_new(a, J_DICT);
