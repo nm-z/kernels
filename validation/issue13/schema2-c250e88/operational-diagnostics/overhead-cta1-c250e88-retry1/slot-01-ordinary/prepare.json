@@ -1,9 +1,0 @@
-{
-  "argv": [
-    "ruby",
-    "/dev/shm/fs13-c250e88/kern/trace_control.rb",
-    "/dev/shm/fs13-c250e88/evidence/schema2/control.json",
-    "ordinary1"
-  ],
-  "status": 0
-}

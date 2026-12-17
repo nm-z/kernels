@@ -1,8 +1,0 @@
-{
-  "rows": 10,
-  "ctas": 1,
-  "cancellation_callback_checked": true,
-  "abort_start_ns": "68843962922262",
-  "abort_end_ns": "68843963015341",
-  "abort_position": "2"
-}
