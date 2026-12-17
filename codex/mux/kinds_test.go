@@ -274,6 +274,24 @@ func startEmbed(t *testing.T, scenario string) *tenv {
 	return e
 }
 
+func TestEmbeddingReadiness(t *testing.T) {
+	e := startEmbed(t, "embed")
+	check := func(path string, want int) {
+		t.Helper()
+		if code, body := e.getAt(e.base, path); code != want {
+			t.Fatalf("%s: got %d %s, want %d", path, code, body, want)
+		}
+	}
+	check("/health", 200)
+	check("/health?model=emb", 200)
+	check("/health?model=unknown", 404)
+	resp := e.post("/v1/services/emb/down", "")
+	resp.Body.Close()
+	e.waitState("emb", StateDown, 10*time.Second)
+	check("/health", 503)
+	check("/health?model=emb", 503)
+}
+
 func TestEmbeddings(t *testing.T) {
 	e := startEmbed(t, "embed")
 	in := e.srv.Service("emb").Info()

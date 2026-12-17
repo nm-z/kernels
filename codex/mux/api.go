@@ -20,12 +20,50 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/services/", s.handleServiceAction)
 	mux.HandleFunc("/v1/capacity", s.handleCapacity)
 	mux.HandleFunc("/v1/events", s.handleEvents)
-	// llama.cpp's health probe: clients written against llama-server (jev's backfill) wait for it before they send
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"ok"}`))
-	})
+	mux.HandleFunc("/health", s.handleHealth)
 	return mux
+}
+
+// A live mux listener is insufficient for embedding clients. Legacy clients
+// omit the model, so require every enabled embed service to accept requests.
+// With no embed services this remains the server liveness check.
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	model := r.URL.Query().Get("model")
+	if model != "" && (s.svcs[model] == nil || s.svcs[model].kind == KindJob) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "unknown_model", "model": model})
+		return
+	}
+	var configured, enabled bool
+	for _, svc := range s.order {
+		if model == "" {
+			if svc.kind != KindEmbed {
+				continue
+			}
+			configured = true
+			if !svc.wantUp() {
+				continue
+			}
+			enabled = true
+		} else if svc.name != model {
+			continue
+		}
+		if conn, state := svc.currentConn(); conn == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "unavailable", "model": svc.name, "state": state,
+			})
+			return
+		}
+	}
+	if configured && !enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "no_enabled_embedding_model"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func methodNotAllowed(w http.ResponseWriter, allow string) {
