@@ -232,6 +232,9 @@ func (s *Server) execute(ctx context.Context, svc *Service, conn *svcConn, q *ex
 	s.hub.Publish("run.start", start)
 
 	live := liveStats{phase: "prefill", prefillTot: np, ctx: svc.cfg.Ctx}
+	submitted := time.Now()
+	var lastProgress time.Time
+	chat, _ := rb.sink.(*chatSink)
 	rb.stats(&live)
 	lastStats := time.Now()
 	dirty := false
@@ -278,6 +281,13 @@ func (s *Server) execute(ctx context.Context, svc *Service, conn *svcConn, q *ex
 					}
 					if m.Total != nil {
 						live.prefillTot = *m.Total
+					}
+					if q.pr.returnProgress && chat != nil && !cancelSent && live.phase == "prefill" &&
+						m.Done != nil && m.Total != nil && *m.Done >= 0 && *m.Done <= *m.Total && *m.Total <= np &&
+						time.Since(lastProgress) >= 500*time.Millisecond {
+						now := time.Now()
+						chat.promptProgress(np, live, now.Sub(submitted))
+						lastProgress = now
 					}
 					dirty = true
 					s.hub.Publish("run.prefill", map[string]any{"service": svc.name, "run": string(id), "done": live.prefillDone, "total": live.prefillTot})

@@ -242,6 +242,13 @@ tokens, `cache_n` those the engine already had, `predicted_n` the tokens made, b
 derived from them, next to `usage`; a `stream:false` answer has the same `timings` next to `usage`. A shim has no such numbers, so its
 stream has no `timings`; after 10 s without a chunk it gets an empty-delta chunk instead of an SSE comment.
 
+On an engine chat stream, `"return_progress":true` also requests chunks
+with `"choices":[]` and a `prompt_progress` object. `total` counts the full
+prompt, `cache` the reused prefix, `processed` the prefix plus positions run,
+and `time_ms` the elapsed milliseconds since dispatch. These updates come
+from engine prefill reports at least 500 ms apart. A short prompt may have
+just one update. Final usage contains the completed counts.
+
 Engine Responses usage reports the mux-measured input and generated counts, their sum as `total_tokens`, prefix reuse as
 `input_tokens_details.cached_tokens` (`prompt_tokens - prefill.total`), and the mux-measured reasoning count. Shim usage includes only
 the integer counts its `done` message reports; absent counts and token-detail objects are omitted rather than sent as empty strings.

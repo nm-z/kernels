@@ -197,6 +197,11 @@ func prepareChat(body []byte, sc *ServiceConfig) (*prepared, *apiError) {
 		return nil, aerr
 	}
 	p := &prepared{chat: true, model: sc.Name, toolInfo: map[string]*toolInfo{}}
+	if v, ok := top["return_progress"]; ok && !isNull(v) {
+		if err := json.Unmarshal(v, &p.returnProgress); err != nil {
+			return nil, badRequest("invalid_return_progress", "return_progress", "return_progress must be a boolean")
+		}
+	}
 	if v, ok := top["stream"]; ok && !isNull(v) {
 		if err := json.Unmarshal(v, &p.stream); err != nil {
 			return nil, badRequest("invalid_stream", "stream", "stream must be a boolean")
@@ -366,14 +371,22 @@ type chatChoice struct {
 }
 
 type chatChunk struct {
-	ID      string        `json:"id"`
-	Object  string        `json:"object"`
-	Created int64         `json:"created"`
-	Model   string        `json:"model"`
-	Options string        `json:"options,omitempty"` // the options the serving model answers with (not an OpenAI field)
-	Choices []chatChoice  `json:"choices"`
-	Usage   *chatUsageOut `json:"usage,omitempty"`
-	Timings *chatTimings  `json:"timings,omitempty"`
+	ID       string          `json:"id"`
+	Object   string          `json:"object"`
+	Created  int64           `json:"created"`
+	Model    string          `json:"model"`
+	Options  string          `json:"options,omitempty"` // the options the serving model answers with (not an OpenAI field)
+	Choices  []chatChoice    `json:"choices"`
+	Usage    *chatUsageOut   `json:"usage,omitempty"`
+	Timings  *chatTimings    `json:"timings,omitempty"`
+	Progress *promptProgress `json:"prompt_progress,omitempty"`
+}
+
+type promptProgress struct {
+	Total     int     `json:"total"`
+	Cache     int     `json:"cache"`
+	Processed int     `json:"processed"`
+	TimeMS    float64 `json:"time_ms"`
 }
 
 // chatTimings is llama.cpp's timings object, which web chat reads for its speeds. Live (a chunk on every
@@ -456,11 +469,25 @@ func newChatSink(w http.ResponseWriter, model string) *chatSink {
 }
 
 func (c *chatSink) chunk(delta map[string]any, finish *string, usage *chatUsageOut, timings *chatTimings) {
-	b, err := json.Marshal(chatChunk{ID: c.id, Object: "chat.completion.chunk", Created: c.created, Model: c.model, Options: c.options,
-		Choices: []chatChoice{{Index: 0, Delta: delta, FinishReason: finish}}, Usage: usage, Timings: timings})
+	c.sendChunk(chatChunk{Choices: []chatChoice{{Index: 0, Delta: delta, FinishReason: finish}}, Usage: usage, Timings: timings})
+}
+
+func (c *chatSink) sendChunk(chunk chatChunk) {
+	chunk.ID, chunk.Object, chunk.Created, chunk.Model, chunk.Options = c.id, "chat.completion.chunk", c.created, c.model, c.options
+	b, err := json.Marshal(chunk)
 	if err == nil {
 		c.put("data: %s\n\n", b)
 	}
+}
+
+func (c *chatSink) promptProgress(total int, live liveStats, elapsed time.Duration) {
+	// The engine counts newly evaluated positions. Chat clients count the
+	// entire prompt, including the prefix that was already in the cache.
+	cached := max(0, total-live.prefillTot)
+	c.sendChunk(chatChunk{Choices: []chatChoice{}, Progress: &promptProgress{
+		Total: total, Cache: cached, Processed: min(total, cached+max(0, live.prefillDone)),
+		TimeMS: float64(elapsed) / float64(time.Millisecond),
+	}})
 }
 
 // comment is the keepalive for a stream that has been silent for 10 s. An engine's timings chunks (at
