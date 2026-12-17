@@ -90,3 +90,19 @@ The [FlashNext production runs](https://github.com/nm-z/flashnext/blob/44af5c1/P
 selected 512 of 544 blocks on all dies at 2,176 tokens. At 4,096 input tokens
 the 16 output IDs matched the sparse reference. Dense attention diverged
 on the third output. This comparison does not measure checkpoint quality.
+
+## Reproducing the cutoff tie
+
+The [pinned external fixtures](https://github.com/nm-z/kernels/tree/77e0c2a/validation/issue11/goldens)
+exercise the [scalar reference](https://github.com/nm-z/kernels/blob/77e0c2a/kern/qsa_oracle.c#L1167-L1208).
+In `full-chain-cutoff-0.npz`, IDs 511 and 512 have adjacent FP32 scores
+1.9828645 and 1.9828646. Division by the FP32 representation of √128 rounds
+both to 0.17526212. The selected final ID changes from 512 to 511 under
+the lower-ID tie rule. Reversing the scores in the second fixture keeps 511.
+Positive scaling preserves exact order but can introduce floating-point ties.
+
+The [four-position logit comparison](https://github.com/nm-z/kernels/blob/77e0c2a/validation/issue11/independent/comparison/versus-historical-candidate.json)
+failed the declared limits. Maximum absolute error was 1.808 against 0.10
+and normalized RMS was 0.0928 against 0.01. The reference used the same
+quantized model. Its [capture provenance](https://github.com/nm-z/kernels/blob/77e0c2a/validation/issue11/independent/README.md)
+does not establish original-checkpoint equivalence.
