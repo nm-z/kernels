@@ -1,1 +1,0 @@
-847383 flock FLOCK WRITE /tmp/flash-sass-engine-validation.lock

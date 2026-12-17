@@ -1,3 +1,0 @@
-    PID    PPID                  STARTED     ELAPSED STAT COMMAND
-3575268       1 Sat Oct 17 18:25:56 2026    03:56:29 Ssl  ./flashcore /mnt/sentry-nfs/flash-next-q2/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf /home/nate/claude/flash-sass-live/kern/libengine.so /tmp/hold-h0.manifest /tmp/hold-h1.manifest /tmp/hold-h2.manifest /tmp/hold-h3.manifest /tmp/hold-h4.manifest /tmp/hold-h5.manifest
- 974103  974100 Fri Oct 16 23:45:25 2026    22:37:00 Sl   ./fence 2 2 2750-3769

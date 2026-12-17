@@ -1,9 +1,0 @@
-index, name, uuid, memory.free [MiB], utilization.gpu [%], clocks.current.sm [MHz]
-0, Tesla M60, GPU-1783441e-9a1a-684e-82bb-14d24e6e0c8f, 52 MiB, 0 %, 1177 MHz
-1, Tesla M60, GPU-ccb8b3a3-f45d-8962-215b-c2b140e4bb28, 16 MiB, 0 %, 1177 MHz
-2, Tesla M60, GPU-c767d250-4454-d181-d648-8706b5f2fb64, 77 MiB, 0 %, 1177 MHz
-3, Tesla M60, GPU-5f06269e-5fe2-ff52-1a0d-b0d0c0c763a6, 7 MiB, 0 %, 1177 MHz
-4, Tesla M60, GPU-906e6ede-6cde-d0dd-5110-d1bb8bf2458d, 3 MiB, 0 %, 1177 MHz
-5, Tesla M60, GPU-1d9dc086-8739-66c2-fa98-f5bf3ef2b2d4, 65 MiB, 0 %, 1177 MHz
-6, Tesla M60, GPU-431371bd-b482-96b2-4b70-04f83c6d075b, 7615 MiB, 0 %, 405 MHz
-7, Tesla M60, GPU-7ed9f65b-0233-0113-dfc1-05f4039decb4, 7480 MiB, 0 %, 405 MHz

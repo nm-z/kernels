@@ -1,2 +1,0 @@
-    PID COMMAND          TYPE MODE  PATH
-4010221 ruby            FLOCK WRITE /tmp/flash-sass-engine-validation.lock

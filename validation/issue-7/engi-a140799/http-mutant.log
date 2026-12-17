@@ -1,1 +1,0 @@
-/home/nate/claude/flash-sass-resolve/issue-7-worker-9zQ4QV24/cpu-final/http-mutant/sequence_http_test.c:48: failed: generation_line(line, sizeof line, in, client[0], &gone) == NULL

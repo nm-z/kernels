@@ -1,2 +1,0 @@
-PID=3575268 CWD=/home/nate/claude/flash-sass-live/kern
-PID=974103 CWD=/home/nate/claude/flash-sass-next/kern

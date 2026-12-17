@@ -1,6 +1,0 @@
-serial/interleaved/snapshot match, sample=none
-serial/interleaved/snapshot match, sample=12345
-short decode completed while other slot was prefilling
-stop, cancelled request and slot reuse passed
-image/M-RoPE and plain-text slots isolated
-sequence_check: passed
