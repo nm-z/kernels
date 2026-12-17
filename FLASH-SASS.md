@@ -1,0 +1,92 @@
+# Flash-SASS measurements
+
+[FlashNext replaced the C and SASS engine](https://github.com/nm-z/kernels/commit/d6b4bf1631fa02afdecebdf5f1398b0561e598c0)
+on October 25, 2026. Use the linked revisions to recover the tools and raw
+records for the six-die runs. Their timing, layouts and numeric results apply
+to those images only.
+
+## Per-token timing
+
+The [schema 2 trace format](https://github.com/nm-z/kernels/blob/dbd465d/docs/phase-trace.md)
+splits the device timeline into dispatch, operation bodies, exchange and PLE
+waits, barriers and publication. Phase zero is recorded. Host callbacks and
+staging have their own clock. Start with a single die and position in a
+reconciliation report, then use the causal bounds to compare dies.
+Summing their overlapping intervals overstates latency.
+
+The [six-die capture set](https://github.com/nm-z/kernels/tree/dbd465d/validation/issue13/schema2-c250e88)
+has commands, manifests, raw samples and a checksum file. Run `sha256sum -c SHA256SUMS`
+inside that directory. The one-CTA and sixteen-CTA spot checks added 17.14%
+and 20.86% respectively to steady delivery time. Both layouts reproduced the
+ordinary image's output tokens. The [lifecycle index](https://github.com/nm-z/kernels/blob/dbd465d/validation/issue13/schema2-c250e88/reconciliation-lifecycle-current/index.json)
+distinguishes the eight trace-producing cases from two rejected inputs.
+
+## Readiness across tokens and reloads
+
+The [router](https://github.com/nm-z/kernels/blob/00e0981/kern/phase/router.lua#L26-L32)
+and [shared expert](https://github.com/nm-z/kernels/blob/00e0981/kern/phase/shared.lua#L28-L34)
+both multiply the token number by 98 with full-width shifts and additions.
+The [phase plan](https://github.com/nm-z/kernels/blob/00e0981/kern/phase/plan.h#L229)
+puts router layers in slots 1–48 and shared layers in 50–97. A stride of 49
+let a shared completion satisfy the following token's router wait.
+
+The [PLE table](https://github.com/nm-z/kernels/blob/00e0981/kern/engine.c#L1075-L1085)
+outlives a library reload. Before launching readers, the host counts collisions,
+clears the ready words from the resume position to the end and issues a release
+fence. A fresh request ID alone could match the previous library's first request.
+
+The [v39 comparisons](https://github.com/nm-z/kernels/blob/00e0981/validation/astra-2026-10-21/exchange-determinism/completion-audit.md)
+cover the combined repairs. The [per-die trace](https://github.com/nm-z/kernels/blob/00e0981/validation/astra-2026-10-21/exchange-determinism/v39-exchanges/exchange-summary.md)
+separates producer skew from publication and polling. Replicating eight stages
+cut peer acquires from 354 to 338 per token per die, but throughput fell from
+31.49 to 30.16 tokens/s on the matched 64-input, 128-output run.
+
+## Concurrent requests
+
+The current [FlashNext scheduler](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L12373-L12464)
+gives each decoding chat a slot, then gives unused positions in a round to
+a prompt. Snapshots and recurrent state belong to the selected sequence.
+Set `FLASHNEXT_NSEQ` on the engine and [`FLASHD_CONCURRENT`](https://github.com/nm-z/kernels/blob/27c62b2/kern/flashd.c#L148-L158)
+on the frontend to match. Both limits matter.
+
+The [four-chat run](https://github.com/nm-z/flashnext/blob/44af5c1/PLAN.md#L1096-L1112)
+matched all four serial answers in 1.85 seconds together versus 2.48 seconds
+serially. Only sequence zero had the full 262,144-position context. The other
+three had 16,384 positions each. The [older C slot design](https://github.com/nm-z/kernels/blob/d47a059/SEQUENCES.md)
+divided one position budget and used a different scheduler.
+
+## Disk-backed PLE failures
+
+In the [disk reader](https://github.com/nm-z/kernels/blob/3b4a12a/kern/ple_io.h),
+positive short reads advance the offset and an interrupt retries the read.
+EOF or another error leaves the unread tail untouched. The
+[engine](https://github.com/nm-z/kernels/blob/3b4a12a/kern/engine.c#L489-L520)
+publishes a failure sentinel for a failed row. The [error protocol](https://github.com/nm-z/kernels/blob/3b4a12a/PLE_IO.md)
+describes the corresponding device and request states.
+
+FlashNext [checks tensor extents](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L98-L133)
+when loading a full model and [addresses the mapped PLE rows](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L1796-L1847)
+directly. The old zero-fill path was specific to `FLASH_PLE_DISK`.
+
+## Sparse attention and request reuse
+
+The old [whole-model acceptance map](https://github.com/nm-z/kernels/blob/6144f41/validation/issue9/ACCEPTANCE.md)
+distinguishes a nine-position run with a one-block budget from the 512-block
+experiment. The former exercised all 48 layers and both KV placements.
+The large-depth component captures used synthetic history. The full
+2,055-position scalar reference reached a durable checkpoint at position 1,248.
+
+Two independent failures in this engine matter when interpreting the runs.
+
+- [Paired reuse](https://github.com/nm-z/kernels/blob/6144f41/validation/issue9/whole-model-3902787/README.md#L122-L129)
+  changed recurrent and logit hashes after 14 passing requests. Scalar mode
+  passed 16 in that run. One later clean matrix could not establish repeatability.
+- [The scalar B512 run](https://github.com/nm-z/kernels/blob/6144f41/validation/issue9/whole-model-e2ff58f/README.md#L154-L191)
+  faulted on die 4. The 1,057 completed positions came from die 0. The
+  [bounded phase recorder](https://github.com/nm-z/kernels/blob/6144f41/validation/issue110/README.md)
+  preserves the last observed dispatch, which can precede a fault.
+
+The [FlashNext production runs](https://github.com/nm-z/flashnext/blob/44af5c1/PLAN.md#L1127-L1142)
+selected 512 of 544 blocks on all dies at 2,176 tokens. At 4,096 input tokens
+the 16 output IDs matched the sparse reference. Dense attention diverged
+on the third output. This comparison does not measure checkpoint quality.
