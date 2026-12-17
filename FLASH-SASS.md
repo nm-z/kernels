@@ -40,3 +40,17 @@ cover the combined repairs. The [per-die trace](https://github.com/nm-z/kernels/
 separates producer skew from publication and polling. Replicating eight stages
 cut peer acquires from 354 to 338 per token per die, but throughput fell from
 31.49 to 30.16 tokens/s on the matched 64-input, 128-output run.
+
+## Concurrent requests
+
+The current [FlashNext scheduler](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L12373-L12464)
+gives each decoding chat a slot, then gives unused positions in a round to
+a prompt. Snapshots and recurrent state belong to the selected sequence.
+Set `FLASHNEXT_NSEQ` on the engine and [`FLASHD_CONCURRENT`](https://github.com/nm-z/kernels/blob/27c62b2/kern/flashd.c#L148-L158)
+on the frontend to match. Both limits matter.
+
+The [four-chat run](https://github.com/nm-z/flashnext/blob/44af5c1/PLAN.md#L1096-L1112)
+matched all four serial answers in 1.85 seconds together versus 2.48 seconds
+serially. Only sequence zero had the full 262,144-position context. The other
+three had 16,384 positions each. The [older C slot design](https://github.com/nm-z/kernels/blob/d47a059/SEQUENCES.md)
+divided one position budget and used a different scheduler.
