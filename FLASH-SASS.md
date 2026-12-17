@@ -54,3 +54,16 @@ matched all four serial answers in 1.85 seconds together versus 2.48 seconds
 serially. Only sequence zero had the full 262,144-position context. The other
 three had 16,384 positions each. The [older C slot design](https://github.com/nm-z/kernels/blob/d47a059/SEQUENCES.md)
 divided one position budget and used a different scheduler.
+
+## Disk-backed PLE failures
+
+In the [disk reader](https://github.com/nm-z/kernels/blob/3b4a12a/kern/ple_io.h),
+positive short reads advance the offset and an interrupt retries the read.
+EOF or another error leaves the unread tail untouched. The
+[engine](https://github.com/nm-z/kernels/blob/3b4a12a/kern/engine.c#L489-L520)
+publishes a failure sentinel for a failed row. The [error protocol](https://github.com/nm-z/kernels/blob/3b4a12a/PLE_IO.md)
+describes the corresponding device and request states.
+
+FlashNext [checks tensor extents](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L98-L133)
+when loading a full model and [addresses the mapped PLE rows](https://github.com/nm-z/flashnext/blob/44af5c1/flashnext.jl#L1796-L1847)
+directly. The old zero-fill path was specific to `FLASH_PLE_DISK`.
