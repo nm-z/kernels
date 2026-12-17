@@ -1,3 +1,0 @@
-line,predicate,producer_line,minimum_age,required_age,inserted_nops,consumer
-"17663","P3","17662","6","13","0","@P3 BRA plerows_WAITRDY"
-"98265","P3","98264","6","13","0","@P3 BRA plegatherq_WAITRDY"

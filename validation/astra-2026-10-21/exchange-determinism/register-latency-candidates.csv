@@ -1,3 +1,0 @@
-line,register,producer_line,minimum_cycles,consumer
-46624,idxscore_acc3,46620,5,"FMNMX idxscore_acc3, idxscore_acc3, RZ, !PT"
-94697,scoreselect_acc3,94693,5,"FMNMX scoreselect_acc3, scoreselect_acc3, RZ, !PT"
