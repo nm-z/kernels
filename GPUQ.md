@@ -28,8 +28,8 @@ the runner's own machine until nm-z/gpuq#122. The card has to be an NVIDIA
 one. A passing run verifies all 64 output values. The queue label includes
 the commit, run ID and attempt number.
 
-The other programs in `test` need a loaded model, a running engine or a
-desktop, and no push runs them.
+The other programs in `test` are tools, or they need a card, a model, a
+running engine or a desktop. No push runs them.
 
 ## Concurrent writers
 
