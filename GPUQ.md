@@ -18,15 +18,20 @@ runs it on GitHub, with one job for each word of `JOBS` in the `Makefile`:
 - `tests`: the words of `TESTS`, among them the build of
   `test/gpuq-cuda.c`.
 
-A new test is a target in the `Makefile` and a word in `TESTS`. One that
-takes minutes is a word in `JOBS` instead and gets a job of its own, with a
-limit of 30 minutes. A new Go test needs no line. The workflow stays as
-it is.
+A new test is a file `test/NAME.mk`:
 
-A run of hours is started by hand. Its target is a word in `MEASURES`,
-writes into `$(OUT)`, and has 340 minutes:
+    TESTS += q27-prefix
+    q27-prefix:
+    	$(JULIA) test/q27-prefix.jl
 
-    gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=WORD
+With `JOBS +=` instead, for a test that takes minutes, it gets a job of its
+own with a limit of 30 minutes. A new Go test needs nothing. The workflow
+stays as it is.
+
+A run of hours is started by hand. Its file says `MEASURES += NAME`. It
+writes into `$(OUT)` and has 340 minutes:
+
+    gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=NAME
 
 What it wrote comes back as an artifact of the run, also when it failed.
 

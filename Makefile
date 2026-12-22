@@ -1,10 +1,11 @@
 # Every test that needs no card: make check. Each push runs it on GitHub, with one job for each word of JOBS.
-# A new test is a target here and a word in TESTS; one that takes minutes is a word in JOBS and gets a job of its own.
-# New Go tests need no line. It takes go, julia 1.13, curl, jq, a C compiler and a systemd user session.
+# A new test is a file test/NAME.mk with the line TESTS += NAME and the rule of NAME. With JOBS += NAME in its place, for
+# a test that takes minutes, it gets a job of its own. So no two branches change the same line. New Go tests need nothing.
+# It takes go, julia 1.13, curl, jq, a C compiler and a systemd user session.
 JOBS = go race tests
 TESTS = mux-jl flashnext-cutoff gpuq-cuda
-# Runs of hours that are started by hand and write their results into $(OUT), the artifact of the run:
-#   gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=WORD
+# Runs of hours that are started by hand (MEASURES += NAME) and write their results into $(OUT), the artifact of the run:
+#   gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=NAME
 MEASURES =
 
 B = build
@@ -14,6 +15,9 @@ OUT = $(B)/out
 JULIA = julia --startup-file=no
 GET = curl -fsSL --retry 5 --max-time 300
 HF = https://huggingface.co
+
+.DEFAULT_GOAL = check
+include $(sort $(wildcard test/*.mk))
 
 .PHONY: check jobs measures $(JOBS) $(TESTS) $(MEASURES)
 .DELETE_ON_ERROR:
