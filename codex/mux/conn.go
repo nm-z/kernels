@@ -43,7 +43,7 @@ type msg struct {
 	Auto      bool   `json:"auto"`      // shim
 	Dims      int    `json:"dims"`      // embed
 	MaxBatch  int    `json:"max_batch"` // embed
-	Device    string `json:"device"`    // embed
+	Device    string `json:"device"`    // what it runs on
 	Title     string `json:"title"`     // job
 
 	// event (any service)
@@ -143,7 +143,7 @@ type svcConn struct {
 	auto      bool   // shim
 	dims      int    // embed
 	maxBatch  int    // embed
-	device    string // embed
+	device    string // what it runs on, in its own words
 	title     string // job
 	capacity  CapacityFacts
 	desktops  *int   // shim, guarded by the service's mu
