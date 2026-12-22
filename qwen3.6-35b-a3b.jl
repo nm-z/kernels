@@ -1,14 +1,14 @@
 # Qwen3.6-35B-A3B GSQ, text inference on engi's RX 7700 XT (gfx1101, 12 GiB).
 # Native Julia/AMDGPU kernels; no llama.cpp, Python, CUDA, or external tokenizer at runtime.
-# One-time dependency setup (outside this checkout):
-#   julia --project=~/.julia/environments/qwen36 -e 'using Pkg; Pkg.add("AMDGPU")'
+# One-time dependency setup:
+#   julia --project=env/amd -e 'using Pkg; Pkg.instantiate()'
 # Run:
-#   julia --project=~/.julia/environments/qwen36 qwen3.6-35b-a3b.jl --prompt 'What is 2+2?' --tokens 32
+#   julia --project=env/amd qwen3.6-35b-a3b.jl --prompt 'What is 2+2?' --tokens 32
 #   ... --download                 fetch the pinned 11.38-GiB text GGUF
 #   ... --prepare                  losslessly pack repeated GSQ scales once
 #   ... --spec mtp|dflash2          exact greedy speculative decoding
 #   ... --compile --spec dflash2    compile/cache a mode without loading weights
-#   QWEN36_COMPILE_GFX1101=1 ... --compile  cross compile on another AMD GPU
+#   QWEN36_COMPILE_GFX1101=1 ... --compile  compile for this card on any machine; needs no GPU
 #   ... --model FILE --raw         complete an untemplated prompt
 # Source checkpoint: https://huggingface.co/ISTA-DASLab/Qwen3.6-35B-A3B-2Bit-GSQ
 # GGUF: https://huggingface.co/chtisgit/Qwen3.6-35B-A3B-2Bit-GSQ-hybrid-GGUF
@@ -129,7 +129,7 @@ const SOURCE_DIGEST=let source=read(@__FILE__,String)
                     clip(r"(?m)^function k_norm!",r"(?m)^# Tokenizer follows")*
                     clip(r"(?m)^struct PMat",r"(?m)^mutable struct Engine")*
                     clip(r"(?m)^function buffers",r"(?m)^const DRAFT_FILE")*
-                    match(r"opt_level=\d+",source).match*
+                    clip(r"(?m)^crosscompile",r"(?m)^function request!")*
                     match(r"(?m)^bf32\(.*$",source).match))
 end
 
@@ -276,7 +276,7 @@ end
     end
 end
 struct DMat
-    W::ROCArray{UInt8,1}
+    W::AbstractVector{UInt8}
     typ::Int
     K::Int
     rows::Int
@@ -985,7 +985,7 @@ end
     :($F(unsafe_load(Core.LLVMPtr{UInt64,1}(getfield(b,:ptr)),$i)))
 end
 activations(b,table)=Activations{typeof(map(pbuf,b))}(UInt64(pointer(table)))
-rocdesc(a::ROCArray)=pbuf(a)
+rocdesc(a::AbstractArray)=pbuf(a)
 rocdesc(a)=a
 @inline av(::Type{T},p::UInt64,n::Integer) where T =
     AMDGPU.ROCDeviceArray{T,1,1}((Int(n),),Core.LLVMPtr{T,1}(p))
@@ -1485,27 +1485,31 @@ mutable struct Engine
     cfg::Config
     keep::Vector{Any}
     states::Vector{Any}
-    blocks::ROCArray{PBlock,1}
+    blocks::AbstractVector{PBlock}
     head::PMat
-    output_norm::ROCArray{Float32,1}
-    embedding::ROCArray{UInt8,1}
+    output_norm::AbstractVector{Float32}
+    embedding::AbstractVector{UInt8}
     b::NamedTuple
     spec::NamedTuple
-    ids::ROCArray{Int32,1}
-    output::ROCArray{Int32,1}
-    control::ROCArray{Int32,1}
-    ticks::ROCArray{UInt64,1}
-    part::ROCArray{Float32,1}
-    ix::ROCArray{Int32,1}
-    expertids::ROCArray{Int32,1}
+    ids::AbstractVector{Int32}
+    output::AbstractVector{Int32}
+    control::AbstractVector{Int32}
+    ticks::AbstractVector{UInt64}
+    part::AbstractVector{Float32}
+    ix::AbstractVector{Int32}
+    expertids::AbstractVector{Int32}
     hostio::NamedTuple
-    descriptors::NTuple{3,ROCArray{UInt64,1}}
+    descriptors::NTuple{3,AbstractVector{UInt64}}
     ctx::Int
     groups::Int
     mode::Int
     kernel::Any
 end
-z(n)=AMDGPU.zeros(Float32,n)
+# Compilation only needs the types and lengths of the arrays. They stay on the host
+# then, so that no other kernel is compiled before the request, for whatever GPU
+# this machine has.
+zeroed(T,n,host)=host ? zeros(T,n) : AMDGPU.zeros(T,n)
+placed(a,host)=host ? a : ROCArray(a)
 function phase(s)
     p=get(ENV,"QWEN36_PHASES",""); isempty(p) || open(io->println(io,time_ns()," ",s),p,"a")
 end
@@ -1522,31 +1526,32 @@ function memorystats(label)
     end
     end
 end
-function buffers(vocab,ctx;draft=false)
+function buffers(vocab,ctx,host;draft=false)
     sizes=(:x=>2048,:xn=>2048,:y=>2048,:qkv=>8192,:u=>8192,:z=>4096,:alpha=>32,:beta=>32,:qdn=>2048,:kdn=>2048,
            :rawdn=>4096,:on=>4096,:qg=>8192,:q=>4096,:k=>(draft ? 1024 : 512),:v=>(draft ? 1024 : 512),:scores=>16ctx,:route=>256,:sg=>1,
            :shg=>(draft ? 6144 : 512),:shu=>(draft ? 6144 : 512),:shh=>(draft ? 6144 : 512),:shout=>2048,
            :eg=>4096,:eu=>4096,:eh=>4096,:ed=>16384,:weights=>8,:logits=>vocab,
            :concat=>4096,:feat=>16384,:ctxh=>2048,:inp=>2048,:coeff=>512,:tmp=>2048,:sel=>256)
-    NamedTuple{Tuple(first.(sizes))}(Tuple(z(8last(s)) for s in sizes))
+    NamedTuple{Tuple(first.(sizes))}(Tuple(zeroed(Float32,8last(s),host) for s in sizes))
 end
 const DRAFT_FILE="Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf"
 const DRAFT_URL="https://huggingface.co/aminya/Qwen3.6-35B-A3B-DFlash2-GGUF/resolve/1e26e3499d865b9d2fc55e019d65b3f0e8ab6846/$DRAFT_FILE"
 const MTP_URL="https://huggingface.co/tomngdev/MTP-Qwen3.6-35B-A3B-GGUF/resolve/180800540ccfee763ff15f4150dfa446237d203b/mtp-Q8_0.gguf"
 function Engine(g,ctx;compileonly=false,mode=0,draftpath=joinpath(dirname(DEFAULT_MODEL),"draft",mode==2 ? DRAFT_FILE : "mtp-Q8_0.gguf"))
-    AMDGPU.functional() || error("AMDGPU is not functional")
+    compileonly && crosscompile() || AMDGPU.functional() || error("AMDGPU is not functional")
+    zs(T,n)=zeroed(T,n,compileonly); z(n)=zs(Float32,n); up(a)=placed(a,compileonly)
     c=Config(g); tk=Tok(g); keep=Any[]; states=Any[]; target=g
     retain(v)=(push!(keep,v);v)
     function mat(g,n)
         t=g.tensors[n]
         typ=t.typ==42 ? 142 : g!==target && draft_quantized(n,t) ? 144 : t.typ
-        m=compileonly ? DMat(AMDGPU.zeros(UInt8,1),typ,t.dims[1],prod(t.dims[2:end])) : DMat(g,n;draft=g!==target)
+        m=compileonly ? DMat(zs(UInt8,1),typ,t.dims[1],prod(t.dims[2:end])) : DMat(g,n;draft=g!==target)
         m.typ in (0,8,30,142,144) || error("$n: unexpected matrix type $(m.typ)")
         retain(m); PMat(m)
     end
-    vec(g,n)=UInt(pointer(retain(compileonly ? z(1) : ROCArray(tensor_f32(g,n)))))
+    vec(g,n)=UInt(pointer(retain(compileonly ? z(1) : up(tensor_f32(g,n)))))
     function state(n;half=false)
-        a=retain(half ? AMDGPU.zeros(Float16,compileonly ? 1 : n) : z(compileonly ? 1 : n)); push!(states,a); UInt(pointer(a))
+        a=retain(zs(half ? Float16 : Float32,compileonly ? 1 : n)); push!(states,a); UInt(pointer(a))
     end
     function block(g,l;snap=0)
         p="blk.$l."; linear=haskey(g.tensors,p*"ssm_a")
@@ -1560,19 +1565,19 @@ function Engine(g,ctx;compileonly=false,mode=0,draftpath=joinpath(dirname(DEFAUL
         PBlock(ms,vs,st,cv,kc,vc,ss,cs,linear)
     end
     bs=[block(g,l;snap=mode==2 ? 8 : mode==1 ? 2 : 0) for l in 0:39]
-    head=mat(g,"output.weight"); norm=retain(ROCArray(tensor_f32(g,"output_norm.weight")))
+    head=mat(g,"output.weight"); norm=retain(up(tensor_f32(g,"output_norm.weight")))
     emb=if compileonly
-        retain(AMDGPU.zeros(UInt8,1))
+        retain(zs(UInt8,1))
     else
         packed=Mmap.mmap(packedembedding(g)); a=retain(ROCArray{UInt8}(undef,length(packed)))
         GC.@preserve packed upload!(a,pointer(packed),length(packed))
         releasepages(packed,0,length(packed)); a
     end
     vocab=length(tk.text)
-    groups=compileonly && get(ENV,"QWEN36_COMPILE_GFX1101","")=="1" ? 27 : Int(AMDGPU.HIP.properties(AMDGPU.device()).multiProcessorCount)
-    b=buffers(vocab,ctx); dummy=PMat(0,0,0,0); eh=dummy; fc=dummy; selector=dummy; pred=dummy; succ=dummy
+    groups=compileonly && crosscompile() ? 27 : Int(AMDGPU.HIP.properties(AMDGPU.device()).multiProcessorCount)
+    b=buffers(vocab,ctx,compileonly); dummy=PMat(0,0,0,0); eh=dummy; fc=dummy; selector=dummy; pred=dummy; succ=dummy
     mn=(UInt64(0),UInt64(0),UInt64(0)); dn=(UInt64(0),UInt64(0)); mbs=PBlock[]; dbs=DPBlock[]
-    mb=mode==1 ? buffers(vocab,ctx) : b; db=mode==2 ? buffers(vocab,ctx;draft=true) : b
+    mb=mode==1 ? buffers(vocab,ctx,compileonly) : b; db=mode==2 ? buffers(vocab,ctx,compileonly;draft=true) : b
     mask=Int32(248077)
     if mode!=0
         isfile(draftpath) || error("missing draft $draftpath; use --download --spec $(mode==2 ? "dflash2" : "mtp")")
@@ -1596,55 +1601,73 @@ function Engine(g,ctx;compileonly=false,mode=0,draftpath=joinpath(dirname(DEFAUL
             end
         end
     end
-    spec=(mb=mb,db=db,mblocks=retain(ROCArray(mbs)),dblocks=retain(ROCArray(dbs)),eh=eh,fc=fc,selector=selector,pred=pred,succ=succ,
-          mnorm=mn,dnorm=dn,last=z(2048),proposal=AMDGPU.zeros(Int32,8),prediction=AMDGPU.zeros(Int32,8),mask=mask,
-          topv=z(8groups*16),topi=AMDGPU.zeros(Int32,8groups*16))
+    spec=(mb=mb,db=db,mblocks=retain(up(mbs)),dblocks=retain(up(dbs)),eh=eh,fc=fc,selector=selector,pred=pred,succ=succ,
+          mnorm=mn,dnorm=dn,last=z(2048),proposal=zs(Int32,8),prediction=zs(Int32,8),mask=mask,
+          topv=z(8groups*16),topi=zs(Int32,8groups*16))
     phase("loaded engine")
     free_upload!()
     hostio=(ids=zeros(Int32,ctx),output=zeros(Int32,ctx),control=zeros(Int32,4),ticks=zeros(UInt64,3))
-    mapped(a)=compileonly ? AMDGPU.zeros(eltype(a),length(a)) : GC.@preserve a unsafe_wrap(ROCArray,pointer(a),(length(a),))
-    descriptor(a)=retain(ROCArray(UInt64[UInt64(pointer(v)) for v in values(a)]))
+    mapped(a)=compileonly ? a : GC.@preserve a unsafe_wrap(ROCArray,pointer(a),(length(a),))
+    descriptor(a)=retain(up(UInt64[UInt64(pointer(v)) for v in values(a)]))
     descriptors=(descriptor(b),descriptor(mb),descriptor(db))
-    Engine(g,tk,c,keep,states,ROCArray(bs),head,norm,emb,b,spec,
+    Engine(g,tk,c,keep,states,up(bs),head,norm,emb,b,spec,
            mapped(hostio.ids),mapped(hostio.output),mapped(hostio.control),mapped(hostio.ticks),
-           z(8groups),AMDGPU.zeros(Int32,8groups),AMDGPU.zeros(Int32,64),hostio,descriptors,ctx,groups,mode,nothing)
+           z(8groups),zs(Int32,8groups),zs(Int32,64),hostio,descriptors,ctx,groups,mode,nothing)
 end
 function reset!(E)
     for a in E.states; fill!(a,zero(eltype(a))); end
     fill!(E.spec.last,0.0f0); AMDGPU.synchronize(;blocking=true); E
 end
-function request_kernel(E,np,nt;compile=false)
+crosscompile()=get(ENV,"QWEN36_COMPILE_GFX1101","")=="1"
+# ROCm's grid barrier takes two forms. Up to gfx10 it is a hardware barrier that HIP
+# initializes before a cooperative launch. From gfx11 on it is a counter in memory,
+# which HIP passes as the hidden argument below, and HIP leaves the hardware barrier
+# alone. An object linked with another GPU's device libraries has the wrong form: its
+# grid barrier waits on hardware nobody initialized, so it must not be launched.
+# https://github.com/ROCm/llvm-project/blob/rocm-7.2.0/amd/device-libs/ockl/src/cg.cl
+function checked_barrier(obj,arch)
+    generation=parse(Int,match(r"^gfx([0-9]+)[0-9a-f]{2}",arch)[1])
+    generation<11 || findfirst(codeunits("hidden_multigrid_sync_arg"),obj)!==nothing ||
+        error("the kernel for $arch lacks the grid barrier of its GPU and must not be launched")
+    obj
+end
+function request_args(E,np,nt)
     sb=merge(map(rocdesc,E.spec),(mb=activations(E.spec.mb,E.descriptors[2]),db=activations(E.spec.db,E.descriptors[3])))
     emb=PBuf{UInt8,typemax(Int32)}(UInt64(pointer(E.embedding)))
-    args=(pbuf(E.blocks),E.head,pbuf(E.output_norm),emb,activations(E.b,E.descriptors[1]),sb,
-          pbuf(E.ids),pbuf(E.output),pbuf(E.control),pbuf(E.ticks),pbuf(E.part),pbuf(E.ix),pbuf(E.expertids),
-          Int32(np),Int32(nt),Int32(E.ctx),E.tk.eos,get(E.tk.ids,"<|im_end|>",E.tk.eos),Val(E.mode))
+    (pbuf(E.blocks),E.head,pbuf(E.output_norm),emb,activations(E.b,E.descriptors[1]),sb,
+     pbuf(E.ids),pbuf(E.output),pbuf(E.control),pbuf(E.ticks),pbuf(E.part),pbuf(E.ix),pbuf(E.expertids),
+     Int32(np),Int32(nt),Int32(E.ctx),E.tk.eos,get(E.tk.ids,"<|im_end|>",E.tk.eos),Val(E.mode))
+end
+function request_kernel(E,np,nt;compile=false)
+    args=request_args(E,np,nt)
     if E.kernel===nothing
         # O1 avoids LLVM's quadratic IRCE pass over the persistent request loop.
         # This is a per-kernel configuration; AMDGPU's global compiler is unchanged.
-        tt=AMDGPU.Runtime.argument_types(map(AMDGPU.rocconvert,args)); dev=AMDGPU.device()
-        cross=get(ENV,"QWEN36_COMPILE_GFX1101","")=="1"
+        tt=AMDGPU.Runtime.argument_types(map(AMDGPU.rocconvert,args)); cross=crosscompile()
         cross && !compile && error("cross compilation cannot launch a request")
-        basecfg=AMDGPU.compiler_config(dev;maxthreads=256,wavefrontsize64=cross ? false : AMDGPU.HIP.wavefrontsize(dev)==64)
-        cfg=AMDGPU.GPUCompiler.CompilerConfig(basecfg;opt_level=1)
-        if cross
+        cfg=if cross
             target=AMDGPU.GPUCompiler.GCNCompilerTarget(;dev_isa="gfx1101",features="+wavefrontsize32,-wavefrontsize64",maxthreads=256)
-            cfg=AMDGPU.GPUCompiler.CompilerConfig(cfg;target=target)
+            params=AMDGPU.Compiler.HIPCompilerParams(false,true,true,0) # what compiler_config gives a wave32 GPU
+            AMDGPU.GPUCompiler.CompilerConfig(target,params;always_inline=true,opt_level=1)
+        else
+            AMDGPU.GPUCompiler.CompilerConfig(AMDGPU.compiler_config(AMDGPU.device();maxthreads=256);opt_level=1)
         end
         source=AMDGPU.methodinstance(typeof(k_request!),tt)
         job=AMDGPU.GPUCompiler.CompilerJob(source,cfg)
-        arch=cross ? "gfx1101" : replace(AMDGPU.HIP.gcn_arch(dev),r"[^A-Za-z0-9_-]"=>"_")
-        key=SOURCE_DIGEST*"-$VERSION-$(pkgversion(AMDGPU))-$arch-$(E.mode)-$(E.ctx)-"*bytes2hex(sha256(string(tt)))
+        arch=cross ? "gfx1101" : replace(AMDGPU.HIP.gcn_arch(AMDGPU.device()),r"[^A-Za-z0-9_-]"=>"_")
+        # The barrier and HIP share a memory layout: a new device library makes a new object.
+        library=bytes2hex(open(sha256,AMDGPU.Compiler.locate_lib("ockl")))
+        key=SOURCE_DIGEST*"-$VERSION-$(pkgversion(AMDGPU))-$arch-$(E.mode)-$(E.ctx)-"*bytes2hex(sha256(string(tt,library)))
         cache=joinpath(get(ENV,"QWEN36_CACHE",joinpath(homedir(),".cache","qwen36")),key)
         mkpath(dirname(cache))
         if isfile(cache*".hsaco") && isfile(cache*".entry")
             cross && return cache
-            mod=AMDGPU.HIP.HIPModule(read(cache*".hsaco"))
+            mod=AMDGPU.HIP.HIPModule(checked_barrier(read(cache*".hsaco"),arch))
             fun=AMDGPU.HIP.HIPFunction(mod,read(cache*".entry",String),Symbol[])
         else
             res=AMDGPU.Compiler.compile_or_lookup(job)
             isempty(res.global_hostcalls) && isempty(res.relocations) || error("persistent kernel unexpectedly requires host pointers")
-            write(cache*".hsaco.part",res.obj); mv(cache*".hsaco.part",cache*".hsaco";force=true)
+            write(cache*".hsaco.part",checked_barrier(res.obj,arch)); mv(cache*".hsaco.part",cache*".hsaco";force=true)
             write(cache*".entry.part",res.entry); mv(cache*".entry.part",cache*".entry";force=true)
             cross && (phase("compiled request"); return cache)
             fun=AMDGPU.Compiler.hiplink(job,res.obj,res.entry,res.global_hostcalls,res.relocations)
@@ -1766,7 +1789,7 @@ function accounting(dir)
 end
 function main(args)
     if "--help" in args
-        println("julia --project=~/.julia/environments/qwen36 qwen3.6-35b-a3b.jl [--model FILE] [--spec none|mtp|dflash2] [--draft-file FILE] [--prompt TEXT] [--tokens N] [--ctx N] [--raw] [--think] [--download] [--prepare] [--compile]")
+        println("julia --project=env/amd qwen3.6-35b-a3b.jl [--model FILE] [--spec none|mtp|dflash2] [--draft-file FILE] [--prompt TEXT] [--tokens N] [--ctx N] [--raw] [--think] [--download] [--prepare] [--compile]")
         return
     end
     opts=Dict{String,String}(); flags=Set{String}(); i=1
