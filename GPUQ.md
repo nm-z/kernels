@@ -7,19 +7,30 @@ See the [Flash-SASS measurements](FLASH-SASS.md) to interpret recordings from th
 
 ## Push checks
 
-A push to any branch runs, on GitHub's own runners:
+`make check` runs every test that needs no card. A push to any branch
+runs it on GitHub, with one job for each word of `JOBS` in the `Makefile`:
 
-- every Go test under `codex`, once plain and once with the race
+- `go` and `race`: every Go test under `codex`, plain and with the race
   detector. The tokenizer tests get the metadata of the served Qwen3.8
   GGUF, without its tensors, and an LFM3 tokenizer that
   `test/lfm3-gguf.jl` makes from the vendor's files. A test that skips
   itself fails the run.
-- `codex/julia/test/runtests.jl`, which runs `Mux.jl` against a fake mux.
-- `test/flashnext-cutoff.jl`, which runs the indexer kernels of
-  `flashnext.jl` on the processor.
-- the build of `test/gpuq-cuda.c`.
+- `tests`: the words of `TESTS`, among them the build of
+  `test/gpuq-cuda.c`.
 
-A push to `master` also runs that program on a card through GPUQ, when the
+A new test is a target in the `Makefile` and a word in `TESTS`. One that
+takes minutes is a word in `JOBS` instead and gets a job of its own, with a
+limit of 30 minutes. A new Go test needs no line. The workflow stays as
+it is.
+
+A run of hours is started by hand. Its target is a word in `MEASURES`,
+writes into `$(OUT)`, and has 340 minutes:
+
+    gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=WORD
+
+What it wrote comes back as an artifact of the run, also when it failed.
+
+A push to `master` also runs `gpuq-cuda` on a card through GPUQ, when the
 repository variable `GPUQ_RUNNER` holds the label of a self-hosted Linux
 x64 runner. GitHub marks the job skipped without the variable. The runner
 needs `gpuq` and `jq` in its `PATH` and compiles nothing. The workflow
