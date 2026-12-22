@@ -32,7 +32,8 @@ type Options struct {
 	JobProgressEvery time.Duration // a job must send progress at least this often (default 10 s)
 	JobFinishGrace   time.Duration // how long a job's process may linger after `finished` (default 30 s)
 
-	cards *cards // this machine's, but for tests
+	cards    *cards                          // this machine's, but for tests
+	services func(net.Listener) net.Listener // the listener services register at, as a test wants it
 }
 
 // Server is mux.
@@ -52,11 +53,12 @@ type Server struct {
 	jobEvery    time.Duration
 	finishGrace time.Duration
 
-	sockLn    net.Listener
-	httpLn    net.Listener
-	httpSrv   *http.Server
-	compatLn  net.Listener // the llama.cpp face (compat_listen), if configured
-	compatSrv *http.Server
+	onServices func(net.Listener) net.Listener // for tests
+	sockLn     net.Listener
+	httpLn     net.Listener
+	httpSrv    *http.Server
+	compatLn   net.Listener // the llama.cpp face (compat_listen), if configured
+	compatSrv  *http.Server
 
 	quit     chan struct{}
 	quitOnce sync.Once
@@ -117,6 +119,7 @@ func New(o Options) (*Server, error) {
 	if s.finishGrace == 0 {
 		s.finishGrace = 30 * time.Second
 	}
+	s.onServices = o.services
 	s.cards = o.cards
 	if s.cards == nil {
 		s.cards = newCards()
@@ -187,6 +190,9 @@ func (s *Server) Start() error {
 		return err
 	}
 	os.Chmod(sock, 0o600)
+	if s.onServices != nil {
+		ln = s.onServices(ln)
+	}
 	s.sockLn = ln
 	hl, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {

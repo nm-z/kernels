@@ -3,6 +3,8 @@ package mux
 import (
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +35,37 @@ func TestLastLineReadAfterExit(t *testing.T) {
 	if done := e.waitState("j", StateDone, 10*time.Second); done.Reason != "nothing to do" {
 		t.Errorf("reason %q", done.Reason)
 	}
+}
+
+// lateListener hands a connection over only when the process that opened it is gone and the supervision loop has had
+// time to act on that.
+type lateListener struct{ net.Listener }
+
+func (l lateListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if pid, _, err := peerCred(nc.(*net.UnixConn)); err == nil && pid != os.Getpid() {
+		waitGone(pid)
+	}
+	return nc, nil
+}
+
+// A job registers, sends `finished` and exits before mux has taken its connection.
+func TestLastLineOfAnUnseenConnection(t *testing.T) {
+	quick := func(t *testing.T, name string, opts Options) {
+		opts.services = func(l net.Listener) net.Listener { return lateListener{l} }
+		opts.JobProgressEvery = time.Minute
+		e := startMuxOpts(t, opts, epSpec{name: name, scenario: "job_quick", kind: KindJob})
+		if done := e.waitState(name, StateDone, 10*time.Second); done.Reason != "nothing to do" {
+			t.Errorf("reason %q", done.Reason)
+		}
+	}
+	t.Run("plain", func(t *testing.T) { quick(t, "j", Options{}) })
+	t.Run("systemd", func(t *testing.T) {
+		quick(t, "q"+strconv.Itoa(os.Getpid()), Options{Supervisor: "systemd", Unit: standInUnit(t)})
+	})
 }
 
 // exitOnClose is a service's connection. Close returns when the process has exited because of it.
