@@ -86,7 +86,7 @@ function bytes(url, off, n; part = 1 << 26)
     end
     error("$url: $(length(todo)) parts from byte $(off + todo[1][1]) on did not come")
 end
-text(url) = read(`curl -sSfL --retry 5 --retry-all-errors $url`)
+text(url) = read(`curl -sfL --retry 20 --retry-delay 1 --retry-all-errors $url`)
 
 # a tensor: R rows of K values each, stored one row after the other from byte off of url on
 struct Tensor; url::String; off::Int; typ::Int; K::Int; R::Int; end
@@ -541,7 +541,7 @@ function main(which, out, nl)
     h = top(m, :head); H = decode(h, fetch_rows(h)); say("output matrix")
     result = Any["model" => which, "layers" => nl, "ids" => length(ids)]
     if which == "gguf"
-        rec = reshape(collect(reinterpret(Float32, read(pipeline(`curl -sSfL --retry 5 $LLAMA`, `gzip -dc`)))), 248320, 4)
+        rec = reshape(collect(reinterpret(Float32, read(pipeline(IOBuffer(text(LLAMA)), `gzip -dc`)))), 248320, 4)
         L = H' * Z[:, texts[1].at]
         append!(result, ["llama.cpp's 4 x 248320 logits: largest difference" => maximum(abs, L .- rec), "llama.cpp's logits: rms difference" => rms(L .- rec),
             "llama.cpp's logits: rms" => rms(rec), "llama.cpp's choices, equal of 4" => count(j -> argmax(L[:, j]) == argmax(rec[:, j]), 1:4)])
