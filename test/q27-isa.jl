@@ -14,12 +14,19 @@ function asm(engine)
         job = G.CompilerJob(G.methodinstance(typeof(f), Tuple{A}), cfg)
         String(G.JuliaContext(_ -> first(G.compile(:asm, job))))
     end
-    s, [strip(first(split(l, ';'))) for l in split(s, '\n') if occursin(r"^\s+[a-z]+_\w+", l)]     # the instructions alone
+    # the instructions alone; Julia numbers the functions it compiles, so the number in the name of a called one is left out
+    s, [replace(strip(first(split(l, ';'))), r"\b(julia_\w+?)_\d+@" => s"\1@") for l in split(s, '\n') if occursin(r"^\s+[a-z]+_\w+", l)]
 end
 number(s, name) = (m = match(Regex("\\.$name:?\\s+(\\d+)"), s); m === nothing ? "?" : m[1])
 t = time(); s, ins = asm(abspath("qwen3.8-27b.jl")); mkpath(dirname(ARGS[1])); write(ARGS[1], s)
 println("gfx900: $(length(ins)) instructions, $(number(s, "vgpr_count")) VGPRs, $(number(s, "sgpr_count")) SGPRs, $(number(s, "group_segment_fixed_size")) bytes shared, $(number(s, "private_segment_fixed_size")) bytes spilled, $(round(Int, time() - t)) s")
 if length(ARGS) > 1
     _, old = asm(abspath(ARGS[2]))
-    println(ins == old ? "the same instructions as $(ARGS[2])" : "not the instructions of $(ARGS[2]): $(length(old)) there, $(count(ins[i] != old[i] for i in 1:min(length(ins), length(old)))) of the first $(min(length(ins), length(old))) differ")
+    at = [i for i in 1:min(length(ins), length(old)) if ins[i] != old[i]]
+    if ins == old
+        println("the same instructions as $(ARGS[2])")
+    else
+        println("not the instructions of $(ARGS[2]): $(length(old)) there, and $(length(at)) of the first $(min(length(ins), length(old))) differ")
+        for i in first(at, 5); println("  $i: ", ins[i], "   there: ", old[i]); end
+    end
 end
