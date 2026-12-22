@@ -2,64 +2,149 @@ name: Push tests
 
 on:
   push:
-    branches: [master]
+    branches: ['**']
 
 permissions:
   contents: read
 
 jobs:
   mux:
-    name: Mux compaction and events
+    name: Go tests${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ''
+            flags: ''
+          - name: ' with the race detector'
+            flags: -race
+    env:
+      MUX_TEST_GGUF: ${{ github.workspace }}/tokenizers/qwen3.8-27b.gguf
+      MUX_TEST_LFM3_GGUF: ${{ github.workspace }}/tokenizers/lfm3-1.7b.gguf
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: go
         with:
           go-version-file: codex/go.mod
-          cache-dependency-path: codex/go.sum
-      - name: Exercise compaction and event replay
+          cache: false
+      - name: Keep the compiled packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go${{ matrix.flags }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('codex/go.sum') }}
+      - name: Keep the tokenizers
+        id: tokenizers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tokenizers
+          key: tokenizers-${{ hashFiles('.github/workflows/push-tests.yml', 'test/lfm3-gguf.jl') }}
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
+        if: steps.tokenizers.outputs.cache-hit != 'true'
+        with:
+          version: '1.13'
+      # The tokenizer tests skip without these two files. The first is the metadata and the tensor table of a GGUF,
+      # without its 19.5 GB of tensors; the second is made from the vendor's files, as the served one is.
+      - name: Get the tokenizers
+        if: steps.tokenizers.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p tokenizers "$RUNNER_TEMP/lfm3"
+          get() { curl -fsSL --retry 3 --max-time 120 "$@"; }
+          hf=https://huggingface.co
+          get -r 0-10995422 -o "$MUX_TEST_GGUF" \
+            $hf/mradermacher/Qwen3.8-27B-GGUF/resolve/860659a596e879987cee91b4c43ae605796f3ef8/Qwen3.8-27B.Q5_K_M.gguf
+          for f in tokenizer.json chat_template.jinja; do
+            get -o "$RUNNER_TEMP/lfm3/$f" $hf/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/$f
+          done
+          sha256sum -c <<EOF
+          742e921a2e44cdd931f42ab0bcf282a5b3adc9a1512ee2dfc0b879b8b4989d68  $MUX_TEST_GGUF
+          7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701  $RUNNER_TEMP/lfm3/tokenizer.json
+          9587f19b9e5a7bff8fb919556267f33fa886c7dce6818a68fe074175b616a094  $RUNNER_TEMP/lfm3/chat_template.jinja
+          EOF
+          julia --startup-file=no test/lfm3-gguf.jl "$RUNNER_TEMP/lfm3" "$MUX_TEST_LFM3_GGUF"
+      # TestSystemdScopes starts services as mux.service does, in scopes of the user's own systemd.
+      - name: Start the user's systemd
+        run: |
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Run every Go test
         working-directory: codex
-        run: go test -count=1 -run '^(TestContextLengthExceeded|TestCompactionRoundTrip|TestCompactionRefusals|TestFitCompactionDropsOldestFirst|TestEventsDBRecordsAndReplays)$' ./mux
+        run: |
+          log="$RUNNER_TEMP/go-test.log"
+          go test -count=1 -timeout 8m -v ${{ matrix.flags }} ./... > "$log" 2>&1 || { cat "$log"; exit 1; }
+          grep -E '^ok ' "$log"
+          echo "$(grep -c '^--- PASS' "$log") tests passed"
+          if grep -A3 -E '^ *--- SKIP' "$log"; then
+            echo '::error::These tests did not run.'
+            exit 1
+          fi
 
+  julia:
+    name: Mux.jl against a fake mux
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
+        with:
+          version: '1.13'
+      - run: julia --startup-file=no codex/julia/test/runtests.jl
+
+  cuda:
+    name: Build the CUDA program
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build against the CUDA headers and the driver's stub
+        run: |
+          archive=cuda_cudart-linux-x86_64-12.9.79-archive
+          curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/cudart.tar.xz" \
+            https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/$archive.tar.xz
+          echo "1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99  $RUNNER_TEMP/cudart.tar.xz" | sha256sum -c
+          tar -xf "$RUNNER_TEMP/cudart.tar.xz" -C "$RUNNER_TEMP"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I"$RUNNER_TEMP/$archive/include" test/gpuq-cuda.c \
+            -L"$RUNNER_TEMP/$archive/lib/stubs" -lcuda -o gpuq-cuda
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: vars.GPUQ_RUNNER != ''
+        with:
+          name: gpuq-cuda
+          path: gpuq-cuda
+          retention-days: 1
+
+  # The runner that GPUQ_RUNNER names has gpuq and nothing else of this job: gpuq decides where the program runs.
   gpuq:
     name: CUDA through GPUQ
-    if: github.repository == 'nm-z/kernels' && vars.GPUQ_RUNNER != ''
+    needs: cuda
+    if: github.repository == 'nm-z/kernels' && github.ref == 'refs/heads/master' && vars.GPUQ_RUNNER != ''
     runs-on: [self-hosted, linux, x64, "${{ vars.GPUQ_RUNNER || 'gpuq' }}"]
     timeout-minutes: 60
     env:
       LABEL: push-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-          sparse-checkout: test/gpuq-cuda.c
-          sparse-checkout-cone-mode: false
-      - name: Build the CUDA program
+          name: gpuq-cuda
+          path: ${{ runner.temp }}/${{ github.run_id }}
+      - name: Submit to the queue
         run: |
-          cuda=${CUDA_HOME:-/opt/cuda}
-          cc -std=c11 -O2 -Wall -Wextra -I"$cuda/include" test/gpuq-cuda.c \
-            -L"$cuda/lib64/stubs" -lcuda -o "$RUNNER_TEMP/$LABEL"
-      - name: Submit to the remote queue
-        shell: bash
-        run: |
-          set -euo pipefail
-          remote='codex/kernels-gpuq/'"$LABEL"
-          ssh -o BatchMode=yes archy 'mkdir -p -m 700 codex/kernels-gpuq'
-          scp -B "$RUNNER_TEMP/$LABEL" "archy:$remote"
-          ssh -o BatchMode=yes archy "chmod 700 '$remote' && gpuq run --name '$LABEL' --timeout 30 -- \"\$HOME/$remote\""
-      - name: Show the recorded failure
-        if: failure()
-        continue-on-error: true
-        run: |
-          id=$(ssh -o BatchMode=yes archy "gpuq query \"SELECT id FROM jobs WHERE label='$LABEL' ORDER BY submitted_ns DESC LIMIT 1\"" | jq -r '.[0].id // empty')
-          if [[ "$id" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-            ssh -o BatchMode=yes archy "gpuq logs '$id'"
-          fi
-      - name: Remove this run's binaries
+          chmod 700 "$RUNNER_TEMP/$GITHUB_RUN_ID/gpuq-cuda"
+          gpuq run --name "$LABEL" --timeout 30 -- "$RUNNER_TEMP/$GITHUB_RUN_ID/gpuq-cuda"
+      - name: Show what the job recorded
         if: always()
         run: |
-          rm -f -- "$RUNNER_TEMP/$LABEL"
-          ssh -o BatchMode=yes archy "rm -f -- 'codex/kernels-gpuq/$LABEL'"
+          id=$(gpuq query "SELECT id FROM jobs WHERE label='$LABEL' ORDER BY submitted_ns DESC LIMIT 1" | jq -r '.[0].id')
+          gpuq logs "$id"
+      - name: Remove the program
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/$GITHUB_RUN_ID"
