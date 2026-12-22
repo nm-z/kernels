@@ -101,10 +101,10 @@ both to 0.17526212. The selected final ID changes from 512 to 511 under
 the lower-ID tie rule. Reversing the scores in the second fixture keeps 511.
 Positive scaling preserves exact order but can introduce floating-point ties.
 
-FlashNext does not divide. `julia test/flashnext-cutoff.jl` runs its indexer
-kernels on the processor with both inputs. The scores have the recorded bits,
-and the dropped block is 511 in the first and 512 in the second, as in the
-pinned reference. The kept block has the larger score in exact arithmetic,
+The `flashnext.jl` in this repository does not divide.
+`julia test/flashnext-cutoff.jl` runs its indexer kernels on the processor
+with both inputs. The scores have the recorded bits, and the dropped block is
+511 in the first and 512 in the second, as in the pinned reference. The kept block has the larger score in exact arithmetic,
 by 8.5e-8. Dividing would drop 512 in both.
 
 The reference's own scores do not tie on these inputs. It ran with FP32 keys
@@ -114,12 +114,12 @@ and [multiplies by the reciprocal on CUDA](https://github.com/pytorch/pytorch/bl
 
 For equal scores `torch.topk` [guarantees no order](https://github.com/pytorch/pytorch/blob/v2.10.0/torch/_torch_docs.py#L11450-L11452).
 Its [CUDA kernel](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/TensorTopK.cu#L134-L172)
-takes the lower index first, as FlashNext does. Its [processor code](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/TopKImpl.h#L64-L69)
+takes the lower index first, as `flashnext.jl` does. Its [processor code](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/TopKImpl.h#L64-L69)
 uses `nth_element`. In the pinned `index-2052.npz`, 42 of 513 blocks score
 zero, and the reference dropped block 149 where the lower-ID rule drops 512.
 
-FlashNext averages, normalizes and rotates a block's keys in FP32 and stores
-them as FP16. The reference casts the average back to the type of the raw keys
+`flashnext.jl` averages, normalizes and rotates a block's keys in FP32 and
+stores them as FP16. The reference casts the average back to the type of the raw keys
 before the norm. In the [layer 3 replay](https://github.com/nm-z/kernels/blob/767c351/validation/issue22/review-20261021-original-layer3/indexer-cutoff-n2053/replay/n2053-indexer-replay.json)
 the largest error of a scaled score against FP64 was 2.7e-5 with an FP16 store
 and 3.0e-4 with the reference's casts to BF16. Every variant chose the same
