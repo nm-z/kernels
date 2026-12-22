@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,21 @@ func startShim(t *testing.T, scenario string) *tenv {
 	e := startMux(t, epSpec{name: "s", scenario: scenario, kind: KindShim, ctx: 128000})
 	e.waitState("s", StateUp, 10*time.Second)
 	return e
+}
+
+// A shim that drives web pages says how many browser desktops it has open; the last count stands, also zero.
+func TestShimDesktops(t *testing.T) {
+	e := startShim(t, "shim")
+	waitFor(t, 5*time.Second, "the shim's desktops in /v1/services", func() bool {
+		resp := e.at(e.base, http.MethodGet, "/v1/services", "")
+		defer resp.Body.Close()
+		var services struct{ Data []ServiceInfo }
+		if err := json.NewDecoder(resp.Body).Decode(&services); err != nil {
+			t.Fatal(err)
+		}
+		open := services.Data[0].Desktops
+		return open != nil && *open == 0
+	})
 }
 
 func TestShimStreaming(t *testing.T) {

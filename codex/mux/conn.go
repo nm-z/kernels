@@ -73,6 +73,7 @@ type msg struct {
 	Options           string          `json:"options"` // the options that model answers with (its reasoning level, its mode)
 	Of                int             `json:"of"`      // route: the most attempts the shim makes for one request
 	Models            []string        `json:"models"`  // every model the shim's provider offers this account
+	Open              *int            `json:"open"`    // desktops: the browser desktops the shim has open
 	MS                *float64        `json:"ms"`
 	Channel           string          `json:"channel"`
 	Text              string          `json:"text"`
@@ -141,6 +142,7 @@ type svcConn struct {
 	device    string // embed
 	title     string // job
 	capacity  CapacityFacts
+	desktops  *int // shim, guarded by the service's mu
 
 	sem      chan struct{} // one token per request running at once
 	dead     chan struct{}
@@ -283,6 +285,10 @@ func (c *svcConn) dispatch(m *msg) {
 	case "models":
 		if c.kind == KindShim {
 			c.svc.reportModels(c, m.Models)
+		}
+	case "desktops":
+		if c.kind == KindShim {
+			c.svc.reportDesktops(c, m.Open)
 		}
 	case "capacity":
 		if c.kind == KindShim {
