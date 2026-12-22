@@ -88,6 +88,9 @@ type msg struct {
 	ResetTime         any             `json:"reset_time"`
 	TokensServedToday any             `json:"tokens_served_today"`
 
+	// models: what the shim says about some of the models it lists
+	ModelInfo map[string]ModelInfo `json:"model_info"`
+
 	// embed
 	Vectors [][]float32 `json:"vectors"`
 
@@ -286,7 +289,7 @@ func (c *svcConn) dispatch(m *msg) {
 		}
 	case "models":
 		if c.kind == KindShim {
-			c.svc.reportModels(c, m.Models)
+			c.svc.reportModels(c, m.Models, m.ModelInfo)
 		}
 	case "desktops":
 		if c.kind == KindShim {

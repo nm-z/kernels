@@ -38,6 +38,28 @@ func TestShimDesktops(t *testing.T) {
 	})
 }
 
+// Both lists show what a shim says about a model beside the names, until it reports its models without it.
+func TestShimModelInfo(t *testing.T) {
+	e := startShim(t, "shim_models")
+	shows := func(want string) func() bool {
+		return func() bool {
+			for _, path := range []string{"/v1/services", "/v1/models"} {
+				var list struct{ Data []map[string]json.RawMessage }
+				e.getJSON(path, &list)
+				if string(list.Data[0]["models"]) != `["a/one","b/two"]` || string(list.Data[0]["model_info"]) != want {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	waitFor(t, 5*time.Second, "the model's description", shows(`{"a/one":{"description":"Free.","trains_on_prompts":true}}`))
+	resp := e.post("/v1/responses", shimBody)
+	readSSE(t, resp.Body)
+	resp.Body.Close()
+	waitFor(t, 5*time.Second, "a list without descriptions", shows(""))
+}
+
 // A shim whose provider is broken says why, and mux shows it until the shim takes it back.
 func TestShimBroken(t *testing.T) {
 	e := startShim(t, "shim")

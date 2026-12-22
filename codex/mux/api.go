@@ -90,6 +90,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			m["ctx"] = in.Ctx
 			m["efforts"] = in.Efforts
 			m["models"] = in.Models
+			if len(in.ModelInfo) > 0 {
+				m["model_info"] = in.ModelInfo
+			}
 		}
 		data = append(data, m)
 	}

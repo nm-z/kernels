@@ -114,6 +114,8 @@ type Service struct {
 	failReq    chan string   // a service broke a rule: kill it and mark failed
 	finishedCh chan struct{} // a job sent `finished`
 	done       chan struct{} // the supervision loop ended
+
+	modelInfo map[string]ModelInfo // a shim: what it said about some of its models, with the last report
 }
 
 func newService(s *Server, cfg *ServiceConfig) *Service {
@@ -126,6 +128,12 @@ func newService(s *Server, cfg *ServiceConfig) *Service {
 		finishedCh: make(chan struct{}, 1),
 		done:       make(chan struct{}),
 	}
+}
+
+// ModelInfo is what a shim says about one of the models it lists.
+type ModelInfo struct {
+	Description     string `json:"description,omitempty"`
+	TrainsOnPrompts *bool  `json:"trains_on_prompts,omitempty"` // whether its maker trains on the prompts; nil when not known
 }
 
 // ServiceInfo is a service as GET /v1/services shows it.
@@ -155,6 +163,8 @@ type ServiceInfo struct {
 	Withdrawn bool      `json:"withdrawn,omitempty"`
 	Desktops  *int      `json:"desktops,omitempty"` // a shim that drives web pages: the browser desktops it has open
 	Broken    string    `json:"broken,omitempty"`   // what is broken at a shim's provider, until an answer has passed
+
+	ModelInfo map[string]ModelInfo `json:"model_info,omitempty"`
 }
 
 func (e *Service) Info() ServiceInfo {
@@ -168,6 +178,7 @@ func (e *Service) infoLocked() ServiceInfo {
 		Name: e.name, Kind: e.kind, State: e.state, Reason: e.reason, Device: e.cfg.Device, Ctx: e.cfg.Ctx,
 		Since: e.since.Format(time.RFC3339), Last: e.last, Progress: e.progress, Log: e.logPath, Up: e.desired,
 		Active: e.active, Queued: e.queued, Vision: e.cfg.Vision, Efforts: e.cfg.Efforts, Models: e.models,
+		ModelInfo: e.modelInfo,
 		Withdrawn: e.kind == KindShim && e.models != nil && len(e.models) == 0,
 	}
 	if e.device != "" && in.Device == "" {
@@ -287,10 +298,10 @@ func (e *Service) CapacitySnapshot() (string, CapacityFacts, time.Time, int) {
 
 // A missing list means unknown. An explicit empty list withdraws the route
 // until its next offer. Ignore reports from a superseded connection.
-func (e *Service) reportModels(c *svcConn, models []string) {
+func (e *Service) reportModels(c *svcConn, models []string, info map[string]ModelInfo) {
 	e.mu.Lock()
 	if e.conn == c && models != nil {
-		e.models = models
+		e.models, e.modelInfo = models, info
 	}
 	e.mu.Unlock()
 }

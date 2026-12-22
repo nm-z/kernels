@@ -107,7 +107,7 @@ Refused: unknown service, wrong peer, `positions < ctx`.
 | `delta` | `id`, `channel` (`reasoning` or `content`), `text` | as it streams |
 | `tool_call` | `id`, `call_id`, `name`, `arguments` (JSON text) | each call |
 | `capacity` | `remaining`, `reset_time`, `tokens_served_today` (provider-reported; each unavailable value is an empty string) | after registration and whenever provider facts change |
-| `models` | `models` (every model the provider offers this account, as the provider names each; read from the provider, never written by hand) | after registration and whenever the list read changes |
+| `models` | `models` (every model the provider offers this account, as the provider names each; read from the provider, never written by hand), optional `model_info` (below) | after registration and whenever the list read changes |
 | `desktops` | `open` (the browser desktops the shim has open now) | a shim that drives web pages: whenever the number changes |
 | `health` | `broken` (what is broken at the provider in one line, or `null`) | a shim whose request met a changed page; `null` after an answer has passed |
 | `done` | `id`, `input_tokens`, `output_tokens`, `total_tokens` (integer counts when reported by the provider) | last |
@@ -117,6 +117,12 @@ Each `capacity` message replaces the shim's complete snapshot; include all three
 empty string when a provider does not expose one. Mux preserves these values without estimating or
 aggregating them. It clears a shim's cached capacity when that shim disconnects or stops. A shim
 sends no periodic keep-alive for capacity.
+
+`model_info` holds what a client should know before it picks one of the models:
+`{"MODEL":{"description":"text for a person","trains_on_prompts":true}}`, with an entry only for a model
+that has something to say. `trains_on_prompts` says whether the model's maker trains on the prompts; leave
+it out when that is not known. A route that picks among providers can read it. Each `models` message
+replaces the names and `model_info` together.
 
 A shim can withdraw its offer with `{"op":"models","models":[]}`. Its service
 stays available for inspection in `/v1/services` with `withdrawn: true`, and
@@ -207,8 +213,8 @@ the run's measurements. The observer stops after 230 seconds.
 | `POST /v1/chat/completions`, `GET /props` | the llama.cpp-compatible face for web chat, below |
 | `POST /v1/embeddings` | the OpenAI embeddings API; embed services |
 | `GET /health?model=NAME` | 200 when NAME accepts requests, 503 when disconnected or stopping, 404 for unknown models. Without a model, all enabled embedding services must be ready. A server with no embedding services reports liveness. |
-| `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","vision","state"}]}` |
-| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models`, `desktops` for a shim that has opened a browser desktop, and `broken` while a shim's provider does not work |
+| `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","model_info","vision","state"}]}`; `model_info` only where a shim reported it |
+| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models, model_info`, `desktops` for a shim that has opened a browser desktop, and `broken` while a shim's provider does not work |
 | `GET /v1/capacity` | each shim's `source, state, remaining, reset_time, tokens_served_today`; absent provider facts are empty strings |
 | `POST /v1/services/NAME/up`, `.../down` | change the desired state (rewrites mux.yaml) |
 | `GET /v1/events?since=TS` | SSE: the recorded events since `TS`, then live ones (state changes, runs, stats, routes, job progress) |
