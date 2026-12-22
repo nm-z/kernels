@@ -15,7 +15,7 @@ runs it on GitHub, with one job for each word of `JOBS` in the `Makefile`:
   GGUF, without its tensors, and an LFM3 tokenizer that
   `test/lfm3-gguf.jl` makes from the vendor's files. A test that skips
   itself fails the run.
-- `tests`: the words of `TESTS`, among them the build of
+- `tests`: the words of `TESTS`, among them the builds of `mux` and of
   `test/gpuq-cuda.c`.
 
 A new test is a file `test/NAME.mk`:

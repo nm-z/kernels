@@ -3,7 +3,7 @@
 # a test that takes minutes, it gets a job of its own. So no two branches change the same line. New Go tests need nothing.
 # It takes go, julia 1.13, curl, jq, a C compiler and a systemd user session.
 JOBS = go race tests
-TESTS = mux-jl flashnext-cutoff gpuq-cuda
+TESTS = mux mux-jl flashnext-cutoff gpuq-cuda
 # Runs of hours that are started by hand (MEASURES += NAME) and write their results into $(OUT), the artifact of the run:
 #   gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=NAME
 MEASURES =
@@ -38,6 +38,12 @@ go race: $(B)/qwen3.8-27b.gguf $(B)/lfm3-1.7b.gguf
 	grep '^ok ' "$$log"; echo "$$(grep -c '^--- PASS' "$$log") tests passed"; \
 	if grep -A3 -E '^ *--- SKIP' "$$log"; then echo 'These tests did not run.'; exit 1; fi
 
+# mux as the machines install it. go version -m PROGRAM shows the commit it was built from.
+mux:
+	@mkdir -p $(PROGRAMS)
+	cd codex && go build -buildvcs=true -o '$(abspath $(PROGRAMS))/mux' ./cmd/mux
+	go version -m $(PROGRAMS)/mux | grep 'vcs\.'
+
 # Mux.jl against a fake mux
 mux-jl:
 	$(JULIA) codex/julia/test/runtests.jl
@@ -50,11 +56,6 @@ flashnext-cutoff:
 gpuq-cuda: $(PROGRAMS)/gpuq-cuda
 
 # ---- what the tests are run with ----
-# the mux binary, for a test that runs an engine under the real mux
-$(B)/mux: $(shell find codex -name '*.go' -o -name '*.[ch]' -o -name go.sum)
-	@mkdir -p $(@D)
-	cd codex && go build -o '$(abspath $@)' ./cmd/mux
-
 CUDART = cuda_cudart-linux-x86_64-12.9.79-archive
 $(PROGRAMS)/gpuq-cuda: test/gpuq-cuda.c $(B)/get/$(CUDART).tar.xz
 	$(call sum,1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99,$(word 2,$^))
