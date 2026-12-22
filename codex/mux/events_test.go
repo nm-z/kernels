@@ -5,10 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -215,7 +217,7 @@ func TestEventsDBRecordsAndReplays(t *testing.T) {
 
 func TestEventLogPersistsAndContinues(t *testing.T) {
 	path := filepath.Join(shortDir(t), "events.db")
-	h, err := NewRecordingHub(path)
+	h, err := NewRecordingHub(path, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +240,7 @@ func TestEventLogPersistsAndContinues(t *testing.T) {
 	h.Close()
 	h.Publish("late", nil) // after Close: dropped, not a panic
 
-	h2, err := NewRecordingHub(path)
+	h2, err := NewRecordingHub(path, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,4 +305,64 @@ func TestTwoMuxesOneEventsDB(t *testing.T) {
 	if len(missing) > 0 {
 		t.Errorf("not in the file: %v", missing)
 	}
+}
+
+// An event that does not get into the file is counted, and the log names the file, the count and the reason. The
+// other events of its batch are written.
+func TestLostEventsAreCounted(t *testing.T) {
+	path := filepath.Join(shortDir(t), "events.db")
+	var mu sync.Mutex
+	var lines []string
+	h, err := NewRecordingHub(path, func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	said := func(n int, count, why string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(lines) != n || !strings.HasPrefix(lines[n-1], path+": ") || !strings.Contains(lines[n-1], ": "+count+" (") || !strings.Contains(lines[n-1], why) {
+			t.Errorf("want %d lines, the last with the file, the count %s and %q: %q", n, count, why, lines)
+		}
+	}
+	h.Publish("one", nil)
+	h.log.flush()
+
+	// something that does not know the lock takes the next number
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO events(rowid, ts, type, json) VALUES(2, '', 'foreign', '{}')`); err != nil {
+		t.Fatal(err)
+	}
+	h.Publish("two", nil)
+	h.Publish("three", nil)
+	evs, err := h.Replay("", 0, 0)
+	if err != nil || len(evs) != 3 || evs[1].Type != "foreign" || evs[2].Type != "three" {
+		t.Errorf("in the file: %v %v", evs, err)
+	}
+	if h.Lost() != 1 {
+		t.Errorf("lost %d, want 1", h.Lost())
+	}
+	said(1, "1", "constraint failed")
+
+	// no insert of a batch can work: all of it is counted, and the log is not flooded
+	if _, err := db.Exec(`DROP TABLE events`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	h.Publish("four", nil)
+	h.Publish("five", nil)
+	h.log.flush()
+	if h.Lost() != 3 {
+		t.Errorf("lost %d, want 3", h.Lost())
+	}
+	said(1, "1", "constraint failed")
+	h.Close()
+	said(2, "3", "the count at its end")
 }

@@ -51,4 +51,8 @@ register. A dev run outside systemd uses process groups (`MUX_SUPERVISOR=systemd
 
 `~/.local/state/mux/<name>.log`: the service's stdout and stderr plus mux lines for each start, stop and
 exit code (`log` in `GET /v1/services`). `~/.local/state/mux/events.db`: SQLite `events(ts, service, run,
-type, json)`, every event. mux's own log: `journalctl --user -u mux`.
+type, json)`, every event. One mux writes to it, and holds `events.db.lock` meanwhile: a second one on the same
+file ends at its start and names the file. Give a test instance a state folder of its own with `XDG_STATE_HOME`.
+When events do not get into the file, mux's log says how many since its start: at once, then at
+most once a minute, and at its end.
+mux's own log: `journalctl --user -u mux`.
