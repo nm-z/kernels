@@ -147,6 +147,33 @@ ID stream has SHA-256 `34e5dd03799e0bcb44d6495d1f95f1cd31e7a57295d1154131a4ef694
 This check isolates the indexer. The [full-model protocol](https://github.com/nm-z/kernels/blob/767c351/MODEL_QUALITY.md)
 also needs teacher-forced logits and held-out inputs.
 
+## An attention layer past the budget
+
+In the `flashnext.jl` of this repository, stages `a` and `b` [select blocks](https://github.com/nm-z/kernels/blob/3715325d1b91d2477219749c5baf7e624806032c/flashnext.jl#L2126-L2142)
+from position 2,051 on. The persistent kernels of stage `b1`, which `--serve`
+uses, [attend to every position](https://github.com/nm-z/kernels/blob/3715325d1b91d2477219749c5baf7e624806032c/flashnext.jl#L4555-L4590)
+at any length, and nothing refuses a longer context. The Float64 reference
+behind `--check` does the same.
+
+`julia test/flashnext-layer.jl` runs a whole attention layer of stage `a` on a
+processor, from the raw projections on, and compares it with the pinned
+reference in Float64. On random projections at positions 2,046 to 2,060:
+
+| Compared | Result |
+| --- | --- |
+| Blocks selected at the ten positions from 2,051 on | all 5,120 the reference's |
+| Output, with the engine's cache given to the reference | off by at most 2.4e-7 |
+| Output, against the reference without INT8 and FP16 | off by at most 6.8e-3 |
+| Cached keys against the reference's, rounded the same way | 2 of 1,055,232 one step apart |
+
+Those two keys lie on the boundary between two INT8 steps. Give the reference
+the engine's cache when you compare outputs, or they add 1e-5 to 7e-5.
+
+The indexer weights of the Q2_0 GGUF are the original checkpoint's: at
+revisions `ed59f92` and `de4b8e4` the projections are equal bit for bit in all
+12 attention layers, and the norms equal the checkpoint's 1 + w. The
+conversion changes a selection only through the activations.
+
 ## Decode depth
 
 The original 36, 28 and 19 tokens/s note lacks a reproducible executable
