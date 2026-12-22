@@ -5,6 +5,7 @@
 #   include("Mux.jl"); using .Mux
 #   Mux.serve(positions = 262144, max_new = 8192, slots = 1) do r     # r::Mux.Run, in its own task
 #       ... run r.ids (stop at r.stop, at most r.max_new new tokens) ...
+#       Mux.cached!(r, n)                # the prompt's first n positions are already in the state (not run)
 #       Mux.prefill!(r, done)            # prompt positions run so far (rate-limited here)
 #       Mux.tokens!(r, ids)              # new token ids, as they are made
 #       Mux.idle!(r, pct)                # the idle % of the run so far, measured by the engine
@@ -95,7 +96,9 @@ mutable struct Run
     stopflag::Threads.Atomic{Bool}
     finished::Bool
     idle::Float64                  # the engine's live idle % of the run so far (NaN: not measured yet)
+    cached::Int                    # prompt positions the engine already holds (not run: prefill's total leaves them out)
 end
+ptotal(r::Run) = length(r.ids) - r.cached
 struct Conn
     io::IO
     lk::ReentrantLock
@@ -105,9 +108,11 @@ send(c::Conn, line) = lock(c.lk) do
 end
 send(r::Run, line) = send(r.conn, line)
 
-"Prompt positions run so far (`done` of the run's `length(r.ids)`)."
+"The prompt's first `n` positions are already in the engine's state (call before `prefill!`); mux reports them as cached."
+cached!(r::Run, n::Integer) = (r.cached = clamp(n, 0, length(r.ids)); nothing)
+"Prompt positions run so far (`done` of the run's `length(r.ids)` less those cached)."
 function prefill!(r::Run, done::Integer)
-    now = time(); total = length(r.ids); done = min(done, total)
+    now = time(); total = ptotal(r); done = min(done, total)
     done <= r.prefilled && return
     r.prefilled = done
     done == total && (r.tpre = now)
@@ -119,7 +124,7 @@ end
 function tokens!(r::Run, ids)
     isempty(ids) && return
     now = time()
-    r.prefilled < length(r.ids) && prefill!(r, length(r.ids))
+    r.prefilled < ptotal(r) && prefill!(r, ptotal(r))
     r.ntok == 0 && (r.tfirst = now)
     r.ntok += length(ids)
     send(r, jobj(:op => "tokens", :id => r.id, :ids => collect(Int, ids)))
@@ -138,7 +143,7 @@ idle!(r::Run, pct::Real) = (r.idle = Float64(pct); nothing)
 "The run's end, with the engine's measured values."
 function done!(r::Run; prefill_tps, decode_tps, idle_pct, stopped::Bool)
     r.finished && return
-    r.prefilled < length(r.ids) && prefill!(r, length(r.ids))
+    r.prefilled < ptotal(r) && prefill!(r, ptotal(r))
     stats!(r)
     send(r, jobj(:op => "done", :id => r.id, :prompt => length(r.ids), :generated => r.ntok,
         :prefill_tps => Float64(prefill_tps), :decode_tps => Float64(decode_tps), :idle_pct => Float64(idle_pct), :stopped => stopped))
@@ -164,7 +169,7 @@ function serve(f; positions::Integer, max_new::Integer, slots::Integer = 1, visi
             ctx = m["ctx"]; @info "mux: registered as $ep, context $ctx"
         elseif op == "run"
             r = Run(m["id"], Int.(m["ids"]), m["max_new"], Int.(m["stop"]), get(m, "images", Any[]), c,
-                    time(), 0.0, 0.0, 0, 0, 0.0, Threads.Atomic{Bool}(false), false, NaN)
+                    time(), 0.0, 0.0, 0, 0, 0.0, Threads.Atomic{Bool}(false), false, NaN, 0)
             runs[r.id] = r
             Threads.@spawn begin
                 Base.acquire(free)
