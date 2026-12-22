@@ -7,7 +7,7 @@
 # gguf: the 2-bit GGUF that flashnext.jl runs. original: the BF16 checkpoint it was made from. OUT gets positions.tsv
 # (each position's loss and choice), layers.tsv (each attention layer on equal inputs), summary.json and, for the GGUF,
 # attention/ (inputs and results of each attention layer, to run an engine's kernels on). LAYERS below 48 leaves out
-# the later layers, to try a change of this file.
+# the later layers, to try a change of this file. FLASHNEXT_GGUF=/FOLDER reads the GGUF's two files there instead.
 #
 # Every text runs with its attention computed in up to three ways:
 #   native  the model's: from 513 completed blocks of 4 positions on, the 512 blocks the indexer scores highest and the
@@ -18,7 +18,8 @@
 using LinearAlgebra, Printf, SHA
 
 const HF = "https://huggingface.co"
-const GGUF = ["$HF/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-0000$i-of-00002.gguf" for i in 1:2]
+const GGUF = [get(ENV, "FLASHNEXT_GGUF", "$HF/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/Q2_0") *
+    "/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-0000$i-of-00002.gguf" for i in 1:2]
 const ORIGINAL = "$HF/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540"
 const KERNELS = "https://raw.githubusercontent.com/nm-z/kernels"
 
@@ -63,6 +64,7 @@ Engine.take_from(joinpath(@__DIR__, "..", "flashnext.jl"), (:gguf_open, :dequant
 const TMP = mktempdir(isdir("/dev/shm") ? "/dev/shm" : tempdir())
 const FETCHED = Threads.Atomic{Int}(0)
 function bytes(url, off, n; part = 1 << 26)
+    startswith(url, "/") && return open(io -> (seek(io, off); b = read(io, n); length(b) == n || error("$url ends early"); b), url)
     out = Vector{UInt8}(undef, n)
     todo = [(o, min(part, n - o)) for o in 0:part:n-1]
     for k in 1:8
