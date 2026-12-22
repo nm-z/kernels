@@ -162,6 +162,7 @@ type ServiceInfo struct {
 	Models    []string  `json:"models,omitempty"`
 	Withdrawn bool      `json:"withdrawn,omitempty"`
 	Desktops  *int      `json:"desktops,omitempty"` // a shim that drives web pages: the browser desktops it has open
+	Broken    string    `json:"broken,omitempty"`   // what is broken at a shim's provider, until an answer has passed
 
 	ModelInfo map[string]ModelInfo `json:"model_info,omitempty"`
 }
@@ -189,6 +190,7 @@ func (e *Service) infoLocked() ServiceInfo {
 	if c := e.conn; c != nil {
 		in.Slots, in.MaxNew, in.Positions, in.Dims, in.Auto = c.slots, c.maxNew, c.positions, c.dims, c.auto
 		in.Desktops = c.desktops
+		in.Broken = c.broken
 	}
 	return in
 }
@@ -311,6 +313,17 @@ func (e *Service) reportDesktops(c *svcConn, open *int) {
 	e.mu.Lock()
 	c.desktops = open
 	e.mu.Unlock()
+}
+
+// reportHealth keeps what a shim says is broken at its provider. Nothing means an answer has passed.
+func (e *Service) reportHealth(c *svcConn, broken *string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if broken == nil {
+		c.broken = ""
+	} else {
+		c.broken = *broken
+	}
 }
 
 func (e *Service) reportCapacity(c *svcConn, m *msg) {

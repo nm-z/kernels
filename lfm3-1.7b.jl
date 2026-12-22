@@ -3103,11 +3103,12 @@ function stream(R::Run)                                         # the log straig
     end
 end
 
-function zenkey()                                               # the OpenCode Zen key through withkey, by a fifo (withkey masks stdout)
+function zenkey()                                               # the OpenCode Zen key through withkey, by a file in memory (withkey masks stdout)
     haskey(ENV, "KEY_OPENCODE_ZEN") && return
-    d = mktempdir(); f = joinpath(d, "k"); run(`mkfifo $f`)
-    pr = run(`withkey "OpenCode Zen" -- sh -c "printf %s \"\$KEY_OPENCODE_ZEN\" > $f"`; wait = false)
-    ENV["KEY_OPENCODE_ZEN"] = read(f, String); wait(pr); rm(d; recursive = true)
+    mktempdir(RT) do d
+        f = joinpath(d, "k"); run(`withkey "OpenCode Zen" -- sh -c 'printenv KEY_OPENCODE_ZEN > "$1"' sh $f`)
+        ENV["KEY_OPENCODE_ZEN"] = readchomp(f)
+    end
 end
 const RT = get(ENV, "XDG_RUNTIME_DIR", "/run/user/$(ccall(:getuid, Cuint, ()))")
 function asmux_up()                                             # the viewer: drawd and orgctl, started here when their endpoints are missing

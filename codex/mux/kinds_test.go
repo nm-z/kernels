@@ -60,6 +60,25 @@ func TestShimModelInfo(t *testing.T) {
 	waitFor(t, 5*time.Second, "a list without descriptions", shows(""))
 }
 
+// A shim whose provider is broken says why, and mux shows it until the shim takes it back.
+func TestShimBroken(t *testing.T) {
+	e := startShim(t, "shim")
+	broken := func() string {
+		resp := e.at(e.base, http.MethodGet, "/v1/services", "")
+		defer resp.Body.Close()
+		var services struct{ Data []ServiceInfo }
+		if err := json.NewDecoder(resp.Body).Decode(&services); err != nil {
+			t.Fatal(err)
+		}
+		return services.Data[0].Broken
+	}
+	waitFor(t, 5*time.Second, "what is broken in /v1/services", func() bool { return broken() == "the page changed" })
+	resp := e.post("/v1/responses", shimBody)
+	readSSE(t, resp.Body)
+	resp.Body.Close()
+	waitFor(t, 5*time.Second, "the shim to take it back after an answer", func() bool { return broken() == "" })
+}
+
 func TestShimStreaming(t *testing.T) {
 	e := startShim(t, "shim")
 	resp := e.post("/v1/responses", shimBody)

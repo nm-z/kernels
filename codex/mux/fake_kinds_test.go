@@ -72,6 +72,7 @@ func fakeShim(sc string) {
 	if sc == "shim" {
 		f.send(map[string]any{"op": "desktops", "open": 1})
 		f.send(map[string]any{"op": "desktops", "open": 0})
+		f.send(map[string]any{"op": "health", "broken": "the page changed"})
 	}
 	if sc == "shim_models" {
 		f.send(map[string]any{"op": "models", "models": []string{"a/one", "b/two"}, "model_info": map[string]any{
@@ -120,6 +121,9 @@ func fakeShimRun(f *fakeSvc, sc, id string, cancel chan struct{}) {
 	}
 	done := func(in, out int) {
 		f.send(map[string]any{"op": "done", "id": id, "input_tokens": in, "output_tokens": out})
+		if sc == "shim" {
+			f.send(map[string]any{"op": "health", "broken": nil})
+		}
 	}
 	switch sc {
 	case "shim_models":
