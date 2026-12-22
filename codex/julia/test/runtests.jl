@@ -4,6 +4,7 @@ include(joinpath(@__DIR__, "..", "Mux.jl")); using .Mux, Sockets, Test
 sock = tempname() * ".sock"; srv = listen(sock)
 ENV["MUX_SOCK"] = sock; ENV["MUX_SERVICE"] = "fake"
 engine = Threads.@spawn Mux.serve(positions = 1000, max_new = 50, slots = 1) do r
+    r.id == "r3" && Mux.cached!(r, 100)
     for p in (256, 512, length(r.ids)); Mux.idle!(r, 12.5); Mux.prefill!(r, p); sleep(0.3); end
     for t in 1:10
         Mux.cancelled(r) && break
@@ -39,6 +40,14 @@ ncancel = let n = 0
     n
 end
 @test ncancel < 10
+# a run whose first 100 prompt positions the engine holds: its prefill counts the other 500
+println(c, """{"op":"run","id":"r3","ids":[$(join(1:600, ','))],"max_new":10,"stop":[],"images":[]}""")
+held = Dict{String,Any}[]
+while true
+    m = Mux.jparse(readline(c)); push!(held, m); m["op"] == "done" && break
+end
+pre = filter(m -> m["op"] == "prefill", held)
+@test all(m -> m["total"] == 500, pre) && pre[end]["done"] == 500 && held[end]["prompt"] == 600
 @test Mux.jparse(Mux.jobj(:a => "x\"\n\\", :b => [1, 2], :c => 1.5, :d => nothing, :e => true)) ==
       Dict("a" => "x\"\n\\", "b" => [1, 2], "c" => 1.5, "d" => nothing, "e" => true)
 close(c); wait(engine); rm(sock)
