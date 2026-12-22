@@ -1753,7 +1753,7 @@ function load_engine(path, devs = cards(); layers = 0:NL-1)
     H === nothing || close(H)
     dies = [Die(devs[d], d - 1, first.(parts[1:end-1, d]), first(parts[end, d]), R) for d in eachindex(devs)]
     @printf("weights resident on %d dies, %d redundant FFN units a die (%d of %d segments kept by mux, %.1f s)\n",
-        length(devs), R, count(last, parts), length(parts), time() - t0)
+        length(devs), R, count(last, parts), length(parts), time() - t0); flush(stdout)
     dies, g
 end
 function cards()
