@@ -28,6 +28,11 @@ the runner's own machine until nm-z/gpuq#122. The card has to be an NVIDIA
 one. A passing run verifies all 64 output values. The queue label includes
 the commit, run ID and attempt number.
 
+Every run keeps the built program for a week. On a machine with an NVIDIA
+card and no runner, this fetches and runs the one of the last push:
+
+    gh run download -R nm-z/kernels -n gpuq-cuda && chmod +x gpuq-cuda && ./gpuq-cuda
+
 The other programs in `test` are tools, or they need a card, a model, a
 running engine or a desktop. No push runs them.
 
