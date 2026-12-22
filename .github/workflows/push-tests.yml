@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch ends the run of the older one. On master every push runs to its end.
+concurrency:
+  group: push-tests-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   list:
     name: List the jobs
