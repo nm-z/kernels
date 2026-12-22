@@ -259,8 +259,16 @@ Konsole, kwin-mcp, Tesseract, bubblewrap and a Codex model catalog, run
 go run ./cmd/dpm -model qwen3.8-27b -dies 4 -out "$HOME/Scratchpad/dpm"
 ```
 
-Each push to GitHub builds it too, for machines where nothing may be built:
-`gh run download -R nm-z/kernels -n programs-tests` brings it as `dpm`.
+Each push to GitHub builds it too, for machines where nothing may be built. This
+brings the `dpm` of master's last run, which GitHub keeps for a week:
+
+```sh
+id=$(gh run list -R nm-z/kernels -w push-tests.yml -b master -s success -L 1 --json databaseId -q '.[0].databaseId')
+gh run download $id -R nm-z/kernels -n programs-tests && chmod +x dpm
+```
+
+After that week, push a branch made from master and name it in place of `master`. Without
+the run's number, `gh` takes the newest programs of any branch.
 
 Use a fresh directory for each run. It gets three pictures, the OCR text and the
 readings of each request. The default mux origin is `http://127.0.0.1:18100`; `-mux`
