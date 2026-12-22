@@ -41,4 +41,10 @@ end
 @test ncancel < 10
 @test Mux.jparse(Mux.jobj(:a => "x\"\n\\", :b => [1, 2], :c => 1.5, :d => nothing, :e => true)) ==
       Dict("a" => "x\"\n\\", "b" => [1, 2], "c" => 1.5, "d" => nothing, "e" => true)
+# a mux that keeps no weights: the engine loads without it (another process: weights() blocks its thread for the answer)
+w = open(`$(Base.julia_cmd()) --startup-file=no -e "include(\"$(joinpath(@__DIR__, "..", "Mux.jl"))\"); print(Mux.weights())"`)
+c2 = accept(srv)
+@test Mux.jparse(readline(c2)) == Dict("op" => "weights", "service" => "fake")
+println(c2, """{"op":"error","message":"register refused: the first line must be a register"}"""); close(c2)
+@test read(w, String) == "nothing"
 close(c); wait(engine); rm(sock)

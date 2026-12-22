@@ -235,6 +235,85 @@ function serve_embed(f; dims::Integer, max_batch::Integer, device::AbstractStrin
         end
     end
 end
+# ---- weights that outlive the engine (PROTOCOL.md): mux keeps a descriptor of each piece of memory they lie in ----
+# A raw blocking socket: a descriptor travels beside its line (SCM_RIGHTS), which a libuv stream can't send.
+struct Segment
+    on::String; bytes::Int; sum::String                    # where it lies, its size, the engine's checksum of its contents
+end
+struct Weights
+    s::Cint; lk::ReentrantLock
+    held::Dict{String,Segment}                             # what mux keeps for this service, by key
+end
+syserr(what) = error(what, ": ", Libc.strerror(Libc.errno()))
+function sendline(s, line, fd)
+    b = Vector{UInt8}(line * "\n"); o = 0
+    while o < length(b)
+        iov = UInt64[UInt64(pointer(b, o + 1)), length(b) - o]; ctl = UInt64[20, 1 | UInt64(1) << 32, fd % UInt32]   # cmsghdr: length, SOL_SOCKET, SCM_RIGHTS
+        n = GC.@preserve b iov ctl begin
+            h = UInt64[0, 0, UInt64(pointer(iov)), 1, fd < 0 ? 0 : UInt64(pointer(ctl)), fd < 0 ? 0 : 24, 0]          # msghdr
+            ccall(:sendmsg, Cssize_t, (Cint, Ptr{UInt64}, Cint), s, h, 0x4000)                                       # MSG_NOSIGNAL
+        end
+        n < 0 && Libc.errno() == Libc.EINTR && continue
+        n < 0 && syserr("mux: weights")
+        o += n; fd = -1
+    end
+end
+function readline_fd(s)
+    line = UInt8[]; b = Vector{UInt8}(undef, 1 << 16); fd = -1
+    while isempty(line) || line[end] != UInt8('\n')
+        iov = UInt64[UInt64(pointer(b)), length(b)]; ctl = zeros(UInt64, 3)
+        n = GC.@preserve b iov ctl begin
+            h = UInt64[0, 0, UInt64(pointer(iov)), 1, UInt64(pointer(ctl)), 24, 0]
+            ccall(:recvmsg, Cssize_t, (Cint, Ptr{UInt64}, Cint), s, h, 0x40000000)                                   # MSG_CMSG_CLOEXEC
+        end
+        n < 0 && Libc.errno() == Libc.EINTR && continue
+        n < 0 && syserr("mux: weights")
+        ctl[1] == 20 && (fd = Int(ctl[3] % Int32))
+        n == 0 && error("mux: weights: the connection closed")
+        append!(line, view(b, 1:n))
+    end
+    jparse(String(line)), fd
+end
+function ask(w::Weights, line, fd = -1)
+    lock(w.lk) do
+        sendline(w.s, line, fd); m, d = readline_fd(w.s)
+        m["op"] == "error" && error("mux: weights: ", m["message"])
+        m, d
+    end
+end
+function held!(w::Weights, m)
+    empty!(w.held)
+    for g in m["segments"]; w.held[g["key"]] = Segment(g["on"], g["bytes"], g["sum"]); end
+    w
+end
+"""
+    weights() -> Weights, or nothing
+
+What mux keeps of this service's weights from its process before this one (`.held`, by key). Nothing without a mux,
+or with one that keeps none: the engine loads into its own memory then. Close it once the weights are placed.
+"""
+function weights()
+    haskey(ENV, "MUX_SOCK") && haskey(ENV, "MUX_SERVICE") || return nothing
+    s = ccall(:socket, Cint, (Cint, Cint, Cint), 1, 1 | 0x80000, 0); s < 0 && syserr("mux: socket")
+    a = zeros(UInt8, 110); a[1] = 1; p = codeunits(ENV["MUX_SOCK"]); length(p) < 108 || error("MUX_SOCK: more than 107 bytes"); copyto!(a, 3, p)
+    ccall(:connect, Cint, (Cint, Ptr{UInt8}, Cuint), s, a, length(a)) == 0 || syserr("mux: $(ENV["MUX_SOCK"])")
+    w = Weights(s, ReentrantLock(), Dict{String,Segment}())
+    sendline(s, jobj(:op => "weights", :service => ENV["MUX_SERVICE"]), -1)
+    m, _ = readline_fd(s)
+    m["op"] == "weights" && return held!(w, m)
+    @warn "mux keeps no weights: $(get(m, "message", ""))"; close(w)
+end
+"Let mux drop every segment whose key is not in `keys`; `w.held` is then what it still keeps."
+keep!(w::Weights, keys) = (held!(w, ask(w, jobj(:op => "keep", :keys => collect(String, keys)))[1]))
+"A descriptor of the segment `key` (the caller closes it, once mapped)."
+function segment(w::Weights, key)
+    _, fd = ask(w, jobj(:op => "segment", :key => key)); fd < 0 && error("mux: weights: no descriptor came for $key"); fd
+end
+"Give mux a descriptor of the filled segment `key` to keep (the caller still closes its own)."
+put!(w::Weights, key, fd; on, sum) = (ask(w, jobj(:op => "put", :key => key, :on => on, :sum => sum), fd); nothing)
+Base.close(w::Weights) = (closefd(w.s); nothing)
+closefd(fd) = ccall(:close, Cint, (Cint,), fd)
+
 function base64decode_(s)
     v(c) = c in 'A':'Z' ? c - 'A' : c in 'a':'z' ? c - 'a' + 26 : c in '0':'9' ? c - '0' + 52 : c in "+-" ? 62 : 63
     out = UInt8[]; acc = UInt32(0); bits = 0

@@ -255,6 +255,9 @@ func fakeEngine(scenario string) {
 		note("child.pid", strconv.Itoa(child.Process.Pid)+"\n")
 	}
 	note("pid", strconv.Itoa(os.Getpid())+"\n")
+	if scenario == "weights" {
+		fakeWeights(out, note)
+	}
 	send(map[string]any{"op": "register", "service": os.Getenv("MUX_SERVICE"), "kind": "engine", "positions": positions, "max_new": maxNew, "slots": slots, "vision": true})
 
 	br := bufio.NewReaderSize(conn, 1<<20)

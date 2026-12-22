@@ -114,6 +114,9 @@ type Service struct {
 	finishedCh chan struct{} // a job sent `finished`
 	done       chan struct{} // the supervision loop ended
 
+	weights map[string]*segment // what mux keeps of its weights between two of its processes (weights.go)
+	restart bool                // a restart was asked for since its process started
+
 	modelInfo map[string]ModelInfo // a shim: what it said about some of its models, with the last report
 }
 
@@ -164,6 +167,7 @@ type ServiceInfo struct {
 	Broken    string    `json:"broken,omitempty"`   // what is broken at a shim's provider, until an answer has passed
 
 	ModelInfo map[string]ModelInfo `json:"model_info,omitempty"`
+	Weights   *WeightsInfo         `json:"weights,omitempty"` // what mux keeps of its weights
 }
 
 func (e *Service) Info() ServiceInfo {
@@ -177,7 +181,7 @@ func (e *Service) infoLocked() ServiceInfo {
 		Name: e.name, Kind: e.kind, State: e.state, Reason: e.reason, Ctx: e.cfg.Ctx,
 		Since: e.since.Format(time.RFC3339), Last: e.last, Progress: e.progress, Log: e.logPath, Up: e.desired,
 		Active: e.active, Queued: e.queued, Vision: e.cfg.Vision, Efforts: e.cfg.Efforts, Models: e.models,
-		ModelInfo: e.modelInfo,
+		ModelInfo: e.modelInfo, Weights: e.weightsInfoLocked(),
 		Withdrawn: e.kind == KindShim && e.models != nil && len(e.models) == 0,
 	}
 	// what the running service says, else what its file says and the machine has
@@ -443,6 +447,7 @@ func (e *Service) loop() {
 	// Pdeathsig fires when the thread that started the child exits: keep this goroutine on one thread.
 	runtime.LockOSThread()
 	defer close(e.done)
+	defer e.dropWeights()
 	backoff := e.s.minBack
 	for {
 		select {
@@ -452,6 +457,7 @@ func (e *Service) loop() {
 		}
 		if !e.wantUp() {
 			e.mu.Lock()
+			e.keepWeightsLocked(nil) // down while no process ran
 			e.stopping = false
 			e.progress = nil
 			e.setStateLocked(StateDown, "")
@@ -492,6 +498,10 @@ func (e *Service) loop() {
 		e.setStateLocked(StateFailed, res.reason)
 		e.mu.Unlock()
 		e.s.logf("service %s failed: %s", e.name, res.reason)
+		if e.restartAsked() { // while it was ending: now, not after the backoff
+			backoff = e.s.minBack
+			continue
+		}
 		if res.uptime >= healthyUptime {
 			backoff = e.s.minBack
 		}
@@ -550,6 +560,7 @@ func (e *Service) runOnce() (res runResult) {
 	}
 	e.mu.Lock()
 	e.p = p
+	e.restart = false
 	e.stopping = false
 	e.jobRes = nil
 	e.progress = nil
@@ -586,8 +597,13 @@ func (e *Service) runOnce() (res runResult) {
 		case <-exited:
 			exited = nil
 		case <-e.wake:
-			if !e.wantUp() && stopWhy == "" {
+			if stopWhy != "" {
+				continue
+			}
+			if !e.wantUp() {
 				stop("down")
+			} else if e.restartAsked() {
+				stop("restart")
 			}
 		case r := <-e.failReq:
 			if stopWhy == "" {
@@ -635,8 +651,11 @@ func (e *Service) runOnce() (res runResult) {
 	e.conn = nil
 	e.mu.Unlock()
 	res.uptime = p.uptime()
+	if stopWhy == "down" { // also when it is wanted up again by now
+		e.dropWeights()
+	}
 	switch {
-	case stopWhy == "down" || stopWhy == "quit":
+	case stopWhy == "down" || stopWhy == "restart" || stopWhy == "quit":
 		res.stopped = true
 	case stopWhy == "fail":
 		res.reason = failWhy
@@ -652,6 +671,28 @@ func (e *Service) runOnce() (res runResult) {
 		res.reason = "exited: " + p.exitDescription()
 	}
 	return res
+}
+
+// Restart ends the service's process and starts a new one. Its weights stay with mux.
+func (e *Service) Restart() error {
+	e.mu.Lock()
+	if !e.desired {
+		e.mu.Unlock()
+		return fmt.Errorf("service %s is down", e.name)
+	}
+	e.restart = true
+	e.mu.Unlock()
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (e *Service) restartAsked() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.restart
 }
 
 func (e *Service) markStopping() {

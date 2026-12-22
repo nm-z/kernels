@@ -1,7 +1,7 @@
 // mux serves AI on one host: it starts and stops every service and serves the Responses API.
 //
 //	mux serve [-f mux.yaml]      the daemon
-//	mux ps [-local] [-json] | up NAME | down NAME | events [-since TS] [-f mux.yaml]
+//	mux ps [-local] [-json] | up NAME | down NAME | restart NAME | events [-since TS] [-f mux.yaml]
 //
 // The CLI finds the daemon through MUX_URL, else the `listen` of the compose file. `mux ps` lists the services of
 // every machine the host file's `fleet:` names (this one through its daemon, the others through ssh), one table
@@ -40,7 +40,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage: mux serve [-f FILE]
        mux ps [-local] [-json] [-f FILE]
        mux events [-since TS] [-f FILE]
-       mux up NAME | down NAME [-f FILE]
+       mux up NAME | down NAME | restart NAME [-f FILE]
 
 `)
 	fmt.Fprintln(os.Stderr, "file:", file)
@@ -92,7 +92,7 @@ func main() {
 		serve(file)
 	case "ps":
 		ps(file, local, asJSON)
-	case "up", "down":
+	case "up", "down", "restart":
 		if len(rest) != 2 {
 			usage()
 		}
@@ -438,6 +438,10 @@ func toggle(base, name, action string) {
 	if err := json.Unmarshal(call("POST", base+"/v1/services/"+name+"/"+action), &e); err != nil {
 		fmt.Fprintln(os.Stderr, "mux:", err)
 		os.Exit(1)
+	}
+	if action == "restart" {
+		fmt.Printf("%s: restarting\n", e.Name)
+		return
 	}
 	fmt.Printf("%s: %s (desired %s)\n", e.Name, e.State, action)
 }

@@ -179,12 +179,12 @@ func hasCapacityValue(value any) bool {
 	return true
 }
 
-// POST /v1/services/NAME/up and /down
+// POST /v1/services/NAME/up, /down and /restart
 func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/services/")
 	name, action, ok := strings.Cut(rest, "/")
-	if !ok || (action != "up" && action != "down") {
-		writeAPIError(w, &apiError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "not_found", Message: "use POST /v1/services/NAME/up or /down"})
+	if !ok || (action != "up" && action != "down" && action != "restart") {
+		writeAPIError(w, &apiError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "not_found", Message: "use POST /v1/services/NAME/up, /down or /restart"})
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -194,6 +194,14 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	e := s.svcs[name]
 	if e == nil {
 		writeAPIError(w, &apiError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "service_not_found", Message: fmt.Sprintf("no service %q", name)})
+		return
+	}
+	if action == "restart" {
+		if err := e.Restart(); err != nil {
+			writeAPIError(w, &apiError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "service_down", Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, e.Info())
 		return
 	}
 	if err := s.SetServiceUp(name, action == "up"); err != nil {

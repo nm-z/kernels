@@ -45,6 +45,7 @@ register. A dev run outside systemd uses process groups (`MUX_SUPERVISOR=systemd
     mux serve [-f FILE]         the daemon
     mux ps                      every service: kind, state, pid, last run or job progress
     mux up NAME | down NAME     desired state; rewrites `up:` (`up` re-runs a done job)
+    mux restart NAME            a new process of a service that is up; the weights mux keeps for it stay
     mux events [-since TS]      recorded events since TS (RFC 3339 or Unix seconds), then live
 
 ## Logs and events

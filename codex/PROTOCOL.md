@@ -165,6 +165,44 @@ mux → embed: `run` with `id`, `texts`. Runs past the first may arrive before i
 | `progress` | `pct` (0–100), `detail` (what it is on) | at least every 10 s and on every change of `pct` |
 | `finished` | `ok`, `message` | last; the process then exits (the service becomes `done`) |
 
+### Weights that outlive the engine
+
+Loading a model takes minutes; the process that did it may crash or be replaced any time. An engine can lay its weights
+in **segments**, pieces of memory behind a descriptor (a dma-buf of a card's memory, or a memfd), and give mux a
+descriptor of each. The kernel frees such memory when its last descriptor and its last mapping are gone, so it stays
+when the engine ends, and the next engine maps it instead of reading the file.
+
+mux keeps a service's segments while the service crashes, fails or is restarted (`mux restart NAME`). It drops them
+when the service is set down, when mux ends, and when the service's next process does not name their keys.
+
+The process connects to `MUX_SOCK` a second time, before it registers. It sends one JSON line at a time and waits for
+the answer. A descriptor travels beside its line (`SCM_RIGHTS`). Any kind of service may do this, but only from the
+process mux started.
+
+| service → mux | fields | mux answers |
+|---|---|---|
+| `weights` | `service` | `weights` with `segments`: `key`, `on`, `bytes`, `sum` of each one it keeps |
+| `keep` | `keys` (every segment this process will use) | `weights`, as above, once every other segment is dropped |
+| `segment` | `key` | `segment` with `key`, and a descriptor |
+| `put` | `key`, `on` (which card, in the engine's words), `sum` (its checksum of the contents), and a descriptor of the filled segment | `kept` with `key` |
+
+After `error` (`message`) mux closes the connection. An older mux answers `weights` with `error`: load without it then.
+
+What an engine has to do:
+
+- Name in the key everything the contents depend on: the file (not only its path), the tensors and ranges, their
+  places in the segment, the byte layout, the card. mux compares keys and understands nothing in them.
+- `keep` before allocating: memory mux holds is taken memory, for this engine and for every other program.
+- `put` a segment only when it is completely filled. A process that dies halfway leaves whole segments only.
+- Check `sum` after mapping. A card's reset leaves the memory allocated and its contents lost.
+
+`qwen3.8-27b.jl` does this (`load_engine`, with the client in `julia/Mux.jl`), one segment a layer and die.
+`GET /v1/services` shows `weights` (`segments`, `bytes`) of each service mux keeps some for.
+
+HIP's own IPC handles (`hipIpcGetMemHandle`) are the same dma-bufs behind a socket of the exporting process. They are
+not used here: with ROCm 7.2.4 the exporter keeps a libdrm reference to the buffer that `hipFree` does not drop, so
+the memory of a dropped segment would not come back before the holder ends.
+
 ### any service: events
 
 | service → mux | fields | when |
@@ -217,6 +255,7 @@ the run's measurements. The observer stops after 230 seconds.
 | `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models, model_info`, `desktops` for a shim that has opened a browser desktop, and `broken` while a shim's provider does not work |
 | `GET /v1/capacity` | each shim's `source, state, remaining, reset_time, tokens_served_today`; absent provider facts are empty strings |
 | `POST /v1/services/NAME/up`, `.../down` | change the desired state (rewrites mux.yaml) |
+| `POST /v1/services/NAME/restart` | end the service's process and start a new one; its weights stay. 409 when the service is down |
 | `GET /v1/events?since=TS` | SSE: the recorded events since `TS`, then live ones (state changes, runs, stats, routes, job progress) |
 
 Every event is also appended to `~/.local/state/mux/events.db` (SQLite: `events(ts, service, run, type,
