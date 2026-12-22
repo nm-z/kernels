@@ -86,7 +86,7 @@ jobs:
           fi
 
   julia:
-    name: Mux.jl against a fake mux
+    name: Julia tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -96,7 +96,10 @@ jobs:
       - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
           version: '1.13'
-      - run: julia --startup-file=no codex/julia/test/runtests.jl
+      - name: Mux.jl against a fake mux
+        run: julia --startup-file=no codex/julia/test/runtests.jl
+      - name: The indexer kernels of flashnext.jl on a processor
+        run: julia --startup-file=no test/flashnext-cutoff.jl
 
   cuda:
     name: Build the CUDA program

@@ -15,6 +15,8 @@ A push to any branch runs, on GitHub's own runners:
   `test/lfm3-gguf.jl` makes from the vendor's files. A test that skips
   itself fails the run.
 - `codex/julia/test/runtests.jl`, which runs `Mux.jl` against a fake mux.
+- `test/flashnext-cutoff.jl`, which runs the indexer kernels of
+  `flashnext.jl` on the processor.
 - the build of `test/gpuq-cuda.c`.
 
 A push to `master` also runs that program on a card through GPUQ, when the
