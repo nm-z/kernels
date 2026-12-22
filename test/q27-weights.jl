@@ -106,7 +106,7 @@ const PID = getpid(P)
 crash() = (pid = service()["pid"]; ccall(:kill, Cint, (Cint, Cint), pid, 9); pid)
 const N = (length(Engine.LAYERS) + 1) * length(Engine.DIES)
 try
-    until(() -> success(`$MUX ps -local -json -f $DIR/mux.yaml`), "mux")
+    until(() -> Engine.Mux.jparse(mux("ps", "-local", "-json"))["data"] !== nothing, "mux")
     until(() -> kept() >= 2, "kept segment")
     pid = crash(); until(() -> service()["pid"] != pid, "end of the engine"); k = kept()
     0 < k < N || error("the engine was to end halfway: $k of $N segments")
