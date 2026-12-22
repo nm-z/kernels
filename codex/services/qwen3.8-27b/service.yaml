@@ -5,6 +5,10 @@ ctx: 262144
 efforts: [none, low, medium, high, xhigh]
 vision: false
 device: 4x Radeon Pro V340 (gfx900)
+# Each die, as the engine reckons it before it loads (balr in qwen3.8-27b.jl): its weights 4665 MiB, NR = 2 requests of
+# MAXCTX = 262144 positions 2122, buffers 250, and the 512 it leaves free. Its main memory is not measured, so it is
+# not said here.
+needs: {gpu: {kind: gfx900, dies: 4, memory_mib: 7699, alone: true}}
 command: [/usr/bin/julia, -t, "24", qwen3.8-27b.jl, --model, /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf, --console, /data/models/q27/console.sock]
 cwd: /data/models/q27
 env: {JULIA_DEPOT_PATH: /data/julia-depot}

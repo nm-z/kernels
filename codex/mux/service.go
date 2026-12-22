@@ -115,6 +115,11 @@ type Service struct {
 	done       chan struct{} // the supervision loop ended
 
 	modelInfo map[string]ModelInfo // a shim: what it said about some of its models, with the last report
+
+	upMu    sync.Mutex // one `up` at a time finds a place
+	next    *grant     // the place `up` was given, until a start uses it
+	grant   *grant     // the place of the process
+	offered bool       // the daemon of this machine knows that the service can start here
 }
 
 func newService(s *Server, cfg *ServiceConfig) *Service {
@@ -164,6 +169,9 @@ type ServiceInfo struct {
 	Broken    string    `json:"broken,omitempty"`   // what is broken at a shim's provider, until an answer has passed
 
 	ModelInfo map[string]ModelInfo `json:"model_info,omitempty"`
+
+	Lease   string `json:"lease,omitempty"`    // the room that dsh keeps for it
+	NoLease string `json:"no_lease,omitempty"` // why it runs without, when its service.yaml says what it needs
 }
 
 func (e *Service) Info() ServiceInfo {
@@ -188,6 +196,9 @@ func (e *Service) infoLocked() ServiceInfo {
 	}
 	if e.p != nil {
 		in.PID = e.p.pid
+	}
+	if g := e.grant; g != nil {
+		in.Lease, in.NoLease = g.lease, g.none
 	}
 	if c := e.conn; c != nil {
 		in.Slots, in.MaxNew, in.Positions, in.Dims, in.Auto = c.slots, c.maxNew, c.positions, c.dims, c.auto
@@ -456,6 +467,7 @@ func (e *Service) loop() {
 			e.progress = nil
 			e.setStateLocked(StateDown, "")
 			e.mu.Unlock()
+			e.giveNextBack()
 			select {
 			case <-e.wake:
 			case <-e.s.quit:
@@ -544,12 +556,24 @@ func (e *Service) runOnce() (res runResult) {
 		e.model = model
 		e.mu.Unlock()
 	}
-	p, err := e.s.startProc(e)
+	g := e.takeNext()
+	if g == nil { // nobody was asked for this start: after a crash, after a restart of mux
+		var err error
+		if g, err = e.place(thisMachine); err != nil {
+			return runResult{reason: "not started: " + err.Error()}
+		}
+	}
+	if e.s.quitting() || !e.wantUp() { // finding a place can take a while
+		e.s.giveBack(g.lease)
+		return runResult{stopped: true}
+	}
+	p, err := e.s.startProc(e, g)
 	if err != nil {
+		e.s.giveBack(g.lease)
 		return runResult{reason: fmt.Sprintf("start: %v", err)}
 	}
 	e.mu.Lock()
-	e.p = p
+	e.p, e.grant = p, g
 	e.stopping = false
 	e.jobRes = nil
 	e.progress = nil
@@ -565,6 +589,10 @@ func (e *Service) runOnce() (res runResult) {
 	e.setStateLocked(StateStarting, "")
 	e.mu.Unlock()
 	e.s.logf("service %s: started pid %d", e.name, p.pid)
+	e.giveNextBack() // an `up` that came in between
+	if g.lease != "" {
+		go e.bind(p, g)
+	}
 
 	stopWhy := "" // "" the process is running, else why we stopped it
 	var failWhy string
@@ -615,7 +643,7 @@ func (e *Service) runOnce() (res runResult) {
 	// the process is gone: nothing it started may stay
 	p.reap()
 	if stopWhy == "" { // it exited by itself: what it said last decides how it ended
-		p.readOut()
+		p.readOut(e.s)
 		select {
 		case failWhy = <-e.failReq:
 			stopWhy = "fail"
@@ -626,7 +654,7 @@ func (e *Service) runOnce() (res runResult) {
 	if e.conn != nil {
 		e.conn.close()
 	}
-	e.p = nil
+	e.p, e.grant = nil, nil
 	jobRes := e.jobRes
 	e.mu.Unlock()
 	e.s.runPostStop(e, p)

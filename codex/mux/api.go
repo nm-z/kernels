@@ -179,7 +179,7 @@ func hasCapacityValue(value any) bool {
 	return true
 }
 
-// POST /v1/services/NAME/up and /down
+// POST /v1/services/NAME/up[?on=MACHINE] and /down
 func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/services/")
 	name, action, ok := strings.Cut(rest, "/")
@@ -191,12 +191,21 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "POST")
 		return
 	}
+	if action == "up" {
+		answer, err := s.Up(name, r.URL.Query().Get("on"))
+		if err != nil {
+			writeAPIError(w, upStatus(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, answer)
+		return
+	}
 	e := s.svcs[name]
 	if e == nil {
 		writeAPIError(w, &apiError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "service_not_found", Message: fmt.Sprintf("no service %q", name)})
 		return
 	}
-	if err := s.SetServiceUp(name, action == "up"); err != nil {
+	if err := s.SetServiceUp(name, false); err != nil {
 		writeAPIError(w, &apiError{Status: http.StatusInternalServerError, Type: "server_error", Code: "config_write_failed", Message: err.Error()})
 		return
 	}

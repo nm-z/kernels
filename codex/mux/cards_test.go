@@ -52,6 +52,21 @@ func cardsOn(t *testing.T, devices ...string) *cards {
 	return &cards{bus: bus, ids: []string{filepath.Join(dir, "none"), names}}
 }
 
+// takeOut removes every card with this id from the machine.
+func (c *cards) takeOut(t *testing.T, id string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, one := range c.here {
+		if one.id == id {
+			if err := os.RemoveAll(filepath.Join(c.bus, one.at)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	c.at = time.Time{} // look anew
+}
+
 func TestCards(t *testing.T) {
 	const (
 		four   = "4x Radeon Pro V340 (gfx900)"
@@ -98,7 +113,9 @@ func TestCards(t *testing.T) {
 
 // A running service is listed with the device it reports, one that is down with what the machine has.
 func TestDeviceShown(t *testing.T) {
-	e := startMuxOpts(t, Options{cards: cardsOn(t, "030000 1002:699f")},
+	const v340 = "038000 1002:6864"
+	here := cardsOn(t, "030000 1002:699f", v340, v340, v340, v340)
+	e := startMuxOpts(t, Options{cards: here},
 		epSpec{name: "emb", scenario: "embed", kind: KindEmbed, device: "4x Radeon Pro V340"},
 		epSpec{name: "eng", scenario: "basic", device: "Radeon RX 550"})
 	device := func(name string) string { return e.srv.Service(name).Info().Device }
@@ -111,6 +128,7 @@ func TestDeviceShown(t *testing.T) {
 	}
 	e.at(e.base, http.MethodPost, "/v1/services/emb/down", "").Body.Close()
 	e.waitState("emb", StateDown, 10*time.Second)
+	here.takeOut(t, "1002:6864")
 	if got, want := device("emb"), "missing: 4x Radeon Pro V340; here: 1x Radeon 540/540X/550/550X / RX 540X/550/550X"; got != want {
 		t.Errorf("down: %q, want %q", got, want)
 	}

@@ -5,10 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -215,7 +217,7 @@ func TestEventsDBRecordsAndReplays(t *testing.T) {
 
 func TestEventLogPersistsAndContinues(t *testing.T) {
 	path := filepath.Join(shortDir(t), "events.db")
-	h, err := NewRecordingHub(path)
+	h, err := NewRecordingHub(path, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +240,7 @@ func TestEventLogPersistsAndContinues(t *testing.T) {
 	h.Close()
 	h.Publish("late", nil) // after Close: dropped, not a panic
 
-	h2, err := NewRecordingHub(path)
+	h2, err := NewRecordingHub(path, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,4 +253,116 @@ func TestEventLogPersistsAndContinues(t *testing.T) {
 	if len(evs) != 4 || evs[3].Seq != 4 || evs[3].Type != "service.state" {
 		t.Errorf("after reopen: %v", evs)
 	}
+}
+
+// Two muxes on one events.db: every event of each mux that starts is in the file, and one that does not start says
+// which file it is about.
+func TestTwoMuxesOneEventsDB(t *testing.T) {
+	dir := shortDir(t)
+	path := filepath.Join(dir, "events.db")
+	open := func() (*Server, error) {
+		cfg := &Config{Listen: "127.0.0.1:0", Socket: filepath.Join(dir, "s.sock")}
+		return New(Options{Config: cfg, LogDir: dir, EventsDB: path, Logf: t.Logf})
+	}
+	first, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	muxes := []*Server{first}
+	second, err := open()
+	if err == nil {
+		muxes = append(muxes, second)
+	} else if !strings.Contains(err.Error(), path) {
+		t.Errorf("the second mux ended with %q, which does not name %s", err, path)
+	}
+	missing := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		for j, m := range muxes {
+			run := "mux" + strconv.Itoa(j+1) + "-r" + strconv.Itoa(i)
+			m.Hub().Publish("run.end", map[string]any{"service": "s", "run": run})
+			missing[run] = true
+		}
+	}
+	for _, m := range muxes {
+		m.Shutdown()
+	}
+
+	// the file is free again, and holds them all
+	next, err := open()
+	if err != nil {
+		t.Fatalf("after the others ended: %v", err)
+	}
+	defer next.Shutdown()
+	evs, err := next.Hub().Replay("", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		var m struct{ Run string }
+		json.Unmarshal(ev.Data, &m)
+		delete(missing, m.Run)
+	}
+	if len(missing) > 0 {
+		t.Errorf("not in the file: %v", missing)
+	}
+}
+
+// An event that does not get into the file is counted, and the log names the file, the count and the reason. The
+// other events of its batch are written.
+func TestLostEventsAreCounted(t *testing.T) {
+	path := filepath.Join(shortDir(t), "events.db")
+	var mu sync.Mutex
+	var lines []string
+	h, err := NewRecordingHub(path, func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	said := func(n int, count, why string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(lines) != n || !strings.HasPrefix(lines[n-1], path+": ") || !strings.Contains(lines[n-1], ": "+count+" (") || !strings.Contains(lines[n-1], why) {
+			t.Errorf("want %d lines, the last with the file, the count %s and %q: %q", n, count, why, lines)
+		}
+	}
+	h.Publish("one", nil)
+	h.log.flush()
+
+	// something that does not know the lock takes the next number
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO events(rowid, ts, type, json) VALUES(2, '', 'foreign', '{}')`); err != nil {
+		t.Fatal(err)
+	}
+	h.Publish("two", nil)
+	h.Publish("three", nil)
+	evs, err := h.Replay("", 0, 0)
+	if err != nil || len(evs) != 3 || evs[1].Type != "foreign" || evs[2].Type != "three" {
+		t.Errorf("in the file: %v %v", evs, err)
+	}
+	if h.Lost() != 1 {
+		t.Errorf("lost %d, want 1", h.Lost())
+	}
+	said(1, "1", "constraint failed")
+
+	// no insert of a batch can work: all of it is counted, and the log is not flooded
+	if _, err := db.Exec(`DROP TABLE events`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	h.Publish("four", nil)
+	h.Publish("five", nil)
+	h.log.flush()
+	if h.Lost() != 3 {
+		t.Errorf("lost %d, want 3", h.Lost())
+	}
+	said(1, "1", "constraint failed")
+	h.Close()
+	said(2, "3", "the count at its end")
 }

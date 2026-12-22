@@ -1,7 +1,7 @@
 // mux serves AI on one host: it starts and stops every service and serves the Responses API.
 //
 //	mux serve [-f mux.yaml]      the daemon
-//	mux ps [-local] [-json] | up NAME | down NAME | events [-since TS] [-f mux.yaml]
+//	mux ps [-local] [-json] | up NAME [-on MACHINE] | down NAME | events [-since TS] [-f mux.yaml]
 //
 // The CLI finds the daemon through MUX_URL, else the `listen` of the compose file. `mux ps` lists the services of
 // every machine the host file's `fleet:` names (this one through its daemon, the others through ssh), one table
@@ -40,7 +40,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage: mux serve [-f FILE]
        mux ps [-local] [-json] [-f FILE]
        mux events [-since TS] [-f FILE]
-       mux up NAME | down NAME [-f FILE]
+       mux up NAME [-on MACHINE] | down NAME [-f FILE]
 
 `)
 	fmt.Fprintln(os.Stderr, "file:", file)
@@ -52,7 +52,7 @@ func usage() {
 
 func main() {
 	args := os.Args[1:]
-	since := ""
+	since, on := "", ""
 	local, asJSON := false, false
 	var rest []string
 	for i := 0; i < len(args); i++ {
@@ -74,6 +74,14 @@ func main() {
 			i++
 		case strings.HasPrefix(a, "-since=") || strings.HasPrefix(a, "--since="):
 			since = a[strings.Index(a, "=")+1:]
+		case a == "-on" || a == "--on":
+			if i+1 >= len(args) {
+				usage()
+			}
+			on = args[i+1]
+			i++
+		case strings.HasPrefix(a, "-on=") || strings.HasPrefix(a, "--on="):
+			on = a[strings.Index(a, "=")+1:]
 		case a == "-local" || a == "--local":
 			local = true
 		case a == "-json" || a == "--json":
@@ -93,10 +101,10 @@ func main() {
 	case "ps":
 		ps(file, local, asJSON)
 	case "up", "down":
-		if len(rest) != 2 {
+		if len(rest) != 2 || (on != "" && rest[0] != "up") {
 			usage()
 		}
-		toggle(baseURL(file), rest[1], rest[0])
+		toggle(baseURL(file), rest[1], rest[0], on)
 	case "events":
 		events(baseURL(file), since)
 	default:
@@ -159,10 +167,23 @@ func call(method, url string) []byte {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
-		fmt.Fprintf(os.Stderr, "mux: %s %s: %s\n", method, url, strings.TrimSpace(string(b)))
+		fmt.Fprintln(os.Stderr, "mux:", refusalText(method+" "+url, b))
 		os.Exit(1)
 	}
 	return b
+}
+
+// refusalText is what a refused request says to a person: the message of the API, else all of the answer.
+func refusalText(request string, body []byte) string {
+	var said struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &said) == nil && said.Error.Message != "" {
+		return said.Error.Message
+	}
+	return request + ": " + strings.TrimSpace(string(body))
 }
 
 // hostServices is one machine's answer to ps: its services, or why there are none.
@@ -387,6 +408,9 @@ func printServices(all []hostServices) {
 			if e.Reason != "" {
 				fmt.Printf("%s/%s: %s\n", h.Host, e.Name, e.Reason)
 			}
+			if e.NoLease != "" {
+				fmt.Printf("%s/%s: no lease, %s\n", h.Host, e.Name, e.NoLease)
+			}
 		}
 	}
 }
@@ -433,13 +457,21 @@ func age(d time.Duration) string {
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
 }
 
-func toggle(base, name, action string) {
-	var e mux.ServiceInfo
-	if err := json.Unmarshal(call("POST", base+"/v1/services/"+name+"/"+action), &e); err != nil {
+func toggle(base, name, action, on string) {
+	at := base + "/v1/services/" + name + "/" + action
+	if on != "" {
+		at += "?on=" + url.QueryEscape(on)
+	}
+	var e mux.UpAnswer
+	if err := json.Unmarshal(call("POST", at), &e); err != nil {
 		fmt.Fprintln(os.Stderr, "mux:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("%s: %s (desired %s)\n", e.Name, e.State, action)
+	where := ""
+	if e.Host != "" {
+		where = e.Host + "/"
+	}
+	fmt.Printf("%s%s: %s (desired %s)\n", where, e.Name, e.State, action)
 }
 
 func events(base, since string) {

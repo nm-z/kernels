@@ -14,9 +14,10 @@ func cgroupOf(pid int) string {
 	return string(b)
 }
 
-// TestSystemdScopes runs an endpoint the way the systemd user unit does: in a transient scope bound to
-// the unit mux runs as. A stand-in unit plays mux.service, so the real one is not touched.
-func TestSystemdScopes(t *testing.T) {
+// standInUnit starts a unit that plays mux.service, so the real one is not touched. It skips the test where there is no
+// systemd user session.
+func standInUnit(t *testing.T) string {
+	t.Helper()
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		t.Skip("no systemd-run")
 	}
@@ -29,6 +30,13 @@ func TestSystemdScopes(t *testing.T) {
 		t.Skipf("cannot start a stand-in unit: %v: %s", err, out)
 	}
 	t.Cleanup(func() { exec.Command("systemctl", "--user", "stop", unit).Run() })
+	return unit
+}
+
+// TestSystemdScopes runs an endpoint the way the systemd user unit does: in a transient scope bound to
+// the unit mux runs as.
+func TestSystemdScopes(t *testing.T) {
+	unit := standInUnit(t)
 
 	name := "t" + strconv.Itoa(os.Getpid())
 	scope := "mux-" + name + ".scope"

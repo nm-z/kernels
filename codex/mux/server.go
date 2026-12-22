@@ -32,7 +32,10 @@ type Options struct {
 	JobProgressEvery time.Duration // a job must send progress at least this often (default 10 s)
 	JobFinishGrace   time.Duration // how long a job's process may linger after `finished` (default 30 s)
 
-	cards *cards // this machine's, but for tests
+	cards    *cards                          // this machine's, but for tests
+	dsh      *dsh                            // likewise
+	meminfo  string                          // likewise
+	services func(net.Listener) net.Listener // the listener services register at, as a test wants it
 }
 
 // Server is mux.
@@ -43,6 +46,8 @@ type Server struct {
 	order       []*Service
 	models      modelCache
 	cards       *cards
+	dsh         dsh
+	meminfo     string // the kernel's word on the memory of this machine
 	logDir      string
 	systemd     bool
 	killGrace   time.Duration
@@ -52,11 +57,14 @@ type Server struct {
 	jobEvery    time.Duration
 	finishGrace time.Duration
 
-	sockLn    net.Listener
-	httpLn    net.Listener
-	httpSrv   *http.Server
-	compatLn  net.Listener // the llama.cpp face (compat_listen), if configured
-	compatSrv *http.Server
+	onServices func(net.Listener) net.Listener // for tests
+	sockLn     net.Listener
+	hmu        sync.Mutex
+	hellos     map[chan struct{}]struct{} // connections taken from sockLn that are not yet known as a service's, nor refused
+	httpLn     net.Listener
+	httpSrv    *http.Server
+	compatLn   net.Listener // the llama.cpp face (compat_listen), if configured
+	compatSrv  *http.Server
 
 	quit     chan struct{}
 	quitOnce sync.Once
@@ -67,7 +75,7 @@ func New(o Options) (*Server, error) {
 	if o.Config == nil {
 		return nil, errors.New("no config")
 	}
-	s := &Server{cfg: o.Config, svcs: map[string]*Service{}, quit: make(chan struct{}), killGrace: o.KillGrace}
+	s := &Server{cfg: o.Config, svcs: map[string]*Service{}, hellos: map[chan struct{}]struct{}{}, quit: make(chan struct{}), killGrace: o.KillGrace}
 	if s.killGrace == 0 {
 		s.killGrace = 10 * time.Second
 	}
@@ -96,7 +104,7 @@ func New(o Options) (*Server, error) {
 	if db == "" {
 		db = filepath.Join(s.logDir, "events.db")
 	}
-	hub, err := NewRecordingHub(db)
+	hub, err := NewRecordingHub(db, s.logf)
 	if err != nil {
 		return nil, fmt.Errorf("events.db: %w", err)
 	}
@@ -117,9 +125,18 @@ func New(o Options) (*Server, error) {
 	if s.finishGrace == 0 {
 		s.finishGrace = 30 * time.Second
 	}
+	s.onServices = o.services
 	s.cards = o.cards
 	if s.cards == nil {
 		s.cards = newCards()
+	}
+	s.dsh = dsh{socket: dshSocket(), within: dshPlaceWithin}
+	if o.dsh != nil {
+		s.dsh = *o.dsh
+	}
+	s.meminfo = "/proc/meminfo"
+	if o.meminfo != "" {
+		s.meminfo = o.meminfo
 	}
 	s.unit = o.Unit
 	if s.unit == "" {
@@ -187,6 +204,9 @@ func (s *Server) Start() error {
 		return err
 	}
 	os.Chmod(sock, 0o600)
+	if s.onServices != nil {
+		ln = s.onServices(ln)
+	}
 	s.sockLn = ln
 	hl, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
@@ -222,6 +242,9 @@ func (s *Server) Start() error {
 			defer s.wg.Done()
 			e.loop()
 		}(e)
+		if e.cfg.Needs != nil {
+			go s.offer(e)
+		}
 	}
 	s.hub.Publish("mux.start", map[string]any{"listen": hl.Addr().String(), "services": len(s.order)})
 	sdNotify("READY=1") // (the listeners are bound: a client that waited on the restart can connect now)
@@ -258,7 +281,8 @@ func (s *Server) Shutdown() {
 	s.hub.Close()
 }
 
-// SetServiceUp changes a service's desired state and rewrites `up:` in the host file.
+// SetServiceUp changes a service's desired state on this machine and rewrites `up:` in the host file. Up finds a place
+// for it first.
 func (s *Server) SetServiceUp(name string, up bool) error {
 	e := s.svcs[name]
 	if e == nil {

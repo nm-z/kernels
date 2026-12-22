@@ -35,6 +35,7 @@ type ServiceConfig struct {
 	Env      map[string]string `yaml:"env"`
 	PostStop []string          `yaml:"post_stop"`
 	Restart  string            `yaml:"restart"`
+	Needs    *Needs            `yaml:"needs"` // what dsh gives it a place for; nil: it asks for none
 }
 
 // Config is a host's mux.yaml with the services it names loaded from services_dir.
@@ -48,7 +49,8 @@ type Config struct {
 	// model a chat completion without one runs on.
 	CompatListen  string
 	CompatService string
-	Path          string // where the host file was read from ("" for a built one)
+	Fleet         []string // the machines that run a mux
+	Path          string   // where the host file was read from ("" for a built one)
 }
 
 var defaultEfforts = []string{"none", "low", "medium", "high", "xhigh"}
@@ -66,6 +68,8 @@ type hostFile struct {
 
 	CompatListen  string `yaml:"compat_listen"`
 	CompatService string `yaml:"compat_service"`
+
+	Fleet []string `yaml:"fleet"`
 }
 
 // HostService is one entry of the host file's services.
@@ -82,6 +86,7 @@ type Host struct {
 	Services      []HostService
 	CompatListen  string
 	CompatService string
+	Fleet         []string
 }
 
 // ParseHost reads the text of a host file. Relative services_dir is resolved against base (the
@@ -94,6 +99,10 @@ func ParseHost(b []byte, base string) (*Host, error) {
 	home, _ := os.UserHomeDir()
 	h := &Host{Listen: raw.Listen, Socket: expandHome(raw.Socket, home), ServicesDir: expandHome(raw.ServicesDir, home),
 		CompatListen: raw.CompatListen, CompatService: raw.CompatService}
+	var err error
+	if h.Fleet, err = fleet(raw.Fleet); err != nil {
+		return nil, err
+	}
 	if h.Listen == "" {
 		h.Listen = "127.0.0.1:18100"
 	}
@@ -162,7 +171,7 @@ func loadConfig(b []byte, base string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Config{Listen: h.Listen, Socket: h.Socket, ServicesDir: h.ServicesDir, CompatListen: h.CompatListen, CompatService: h.CompatService}
+	c := &Config{Listen: h.Listen, Socket: h.Socket, ServicesDir: h.ServicesDir, CompatListen: h.CompatListen, CompatService: h.CompatService, Fleet: h.Fleet}
 	for _, hs := range h.Services {
 		sc, err := LoadService(h.ServicesDir, hs.Name)
 		if err != nil {
@@ -358,11 +367,20 @@ func ReadFleet(path string) ([]string, error) {
 	if err := yaml.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	out, err := fleet(raw.Fleet)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return out, nil
+}
+
+// fleet is the machines that `fleet:` names, each once.
+func fleet(names []string) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
-	for _, h := range raw.Fleet {
+	for _, h := range names {
 		if h = strings.TrimSpace(h); h == "" || strings.HasPrefix(h, "-") || strings.ContainsAny(h, " \t\n") {
-			return nil, fmt.Errorf("%s: fleet: %q is not a host name", path, h)
+			return nil, fmt.Errorf("fleet: %q is not a host name", h)
 		}
 		if !seen[h] {
 			seen[h] = true
