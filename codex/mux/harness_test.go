@@ -133,6 +133,9 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 	if opts.LoadModel == nil {
 		opts.LoadModel = func(string) (Model, error) { return fakeModel{}, nil }
 	}
+	if opts.cards == nil {
+		opts.cards = cardsOn(t) // not those of the machine that runs the tests
+	}
 	if opts.JobProgressEvery == 0 {
 		opts.JobProgressEvery = 400 * time.Millisecond
 	}
