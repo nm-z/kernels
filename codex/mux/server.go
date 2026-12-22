@@ -55,6 +55,8 @@ type Server struct {
 
 	onServices func(net.Listener) net.Listener // for tests
 	sockLn     net.Listener
+	hmu        sync.Mutex
+	hellos     map[chan struct{}]struct{} // connections taken from sockLn that are not yet known as a service's, nor refused
 	httpLn     net.Listener
 	httpSrv    *http.Server
 	compatLn   net.Listener // the llama.cpp face (compat_listen), if configured
@@ -69,7 +71,7 @@ func New(o Options) (*Server, error) {
 	if o.Config == nil {
 		return nil, errors.New("no config")
 	}
-	s := &Server{cfg: o.Config, svcs: map[string]*Service{}, quit: make(chan struct{}), killGrace: o.KillGrace}
+	s := &Server{cfg: o.Config, svcs: map[string]*Service{}, hellos: map[chan struct{}]struct{}{}, quit: make(chan struct{}), killGrace: o.KillGrace}
 	if s.killGrace == 0 {
 		s.killGrace = 10 * time.Second
 	}

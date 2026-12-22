@@ -105,3 +105,52 @@ func TestBrokenRuleIsTheReasonAfterExit(t *testing.T) {
 		t.Errorf("the next process: state %s, reason %q", in.State, in.Reason)
 	}
 }
+
+// What mux waits for after an exit: first every connection it has taken and not placed yet, then the last line of
+// those that are the process's.
+func TestReadOutWaitsForUnplacedConnections(t *testing.T) {
+	e := startMux(t)
+	p := &proc{}
+	known := e.srv.hello()
+	read := make(chan struct{})
+	go func() { p.readOut(e.srv); close(read) }()
+	still := func(what string) {
+		t.Helper()
+		select {
+		case <-read:
+			t.Fatalf("it did not wait for %s", what)
+		case <-time.After(seen):
+		}
+	}
+	still("the connection to be placed")
+	c := &svcConn{read: make(chan struct{})}
+	p.addConn(c)
+	known()
+	still("the last line of the connection")
+	close(c.read)
+	select {
+	case <-read:
+	case <-time.After(readOutLimit / 2):
+		t.Error("it waits on after the last line")
+	}
+}
+
+func TestProcContainsItsPeers(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		scope string
+		from  peer
+		want  bool
+	}{
+		{"the process, which has exited", "", peer{pid: 10}, true},
+		{"the process, which has exited, with a scope", "mux-a.scope", peer{pid: 10}, true},
+		{"a descendant", "", peer{pid: 12, parents: []int{11, 10}}, true},
+		{"a process in the scope", "mux-a.scope", peer{pid: 12, cgroup: "0::/x.slice/mux-a.scope\n"}, true},
+		{"another process", "", peer{pid: 12, parents: []int{11, 9}}, false},
+		{"another process, with a scope", "mux-a.scope", peer{pid: 12, cgroup: "0::/x.slice/mux-b.scope\n", parents: []int{10}}, false},
+	} {
+		if got := (&proc{pid: 10, scope: c.scope}).contains(c.from); got != c.want {
+			t.Errorf("%s: %v, want %v", c.what, got, c.want)
+		}
+	}
+}
