@@ -153,6 +153,7 @@ type ServiceInfo struct {
 	Efforts   []string  `json:"efforts,omitempty"`
 	Models    []string  `json:"models,omitempty"`
 	Withdrawn bool      `json:"withdrawn,omitempty"`
+	Desktops  *int      `json:"desktops,omitempty"` // a shim that drives web pages: the browser desktops it has open
 }
 
 func (e *Service) Info() ServiceInfo {
@@ -176,6 +177,7 @@ func (e *Service) infoLocked() ServiceInfo {
 	}
 	if c := e.conn; c != nil {
 		in.Slots, in.MaxNew, in.Positions, in.Dims, in.Auto = c.slots, c.maxNew, c.positions, c.dims, c.auto
+		in.Desktops = c.desktops
 	}
 	return in
 }
@@ -288,6 +290,15 @@ func (e *Service) reportModels(c *svcConn, models []string) {
 	if e.conn == c && models != nil {
 		e.models = models
 	}
+	e.mu.Unlock()
+}
+
+func (e *Service) reportDesktops(c *svcConn, open *int) {
+	if open == nil {
+		return
+	}
+	e.mu.Lock()
+	c.desktops = open
 	e.mu.Unlock()
 }
 

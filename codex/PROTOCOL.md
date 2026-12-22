@@ -108,6 +108,7 @@ Refused: unknown service, wrong peer, `positions < ctx`.
 | `tool_call` | `id`, `call_id`, `name`, `arguments` (JSON text) | each call |
 | `capacity` | `remaining`, `reset_time`, `tokens_served_today` (provider-reported; each unavailable value is an empty string) | after registration and whenever provider facts change |
 | `models` | `models` (every model the provider offers this account, as the provider names each; read from the provider, never written by hand) | after registration and whenever the list read changes |
+| `desktops` | `open` (the browser desktops the shim has open now) | a shim that drives web pages: whenever the number changes |
 | `done` | `id`, `input_tokens`, `output_tokens`, `total_tokens` (integer counts when reported by the provider) | last |
 | `error` | `id`, `message` | |
 
@@ -206,7 +207,7 @@ the run's measurements. The observer stops after 230 seconds.
 | `POST /v1/embeddings` | the OpenAI embeddings API; embed services |
 | `GET /health?model=NAME` | 200 when NAME accepts requests, 503 when disconnected or stopping, 404 for unknown models. Without a model, all enabled embedding services must be ready. A server with no embedding services reports liveness. |
 | `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","vision","state"}]}` |
-| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models` |
+| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models`, and `desktops` for a shim that has opened a browser desktop |
 | `GET /v1/capacity` | each shim's `source, state, remaining, reset_time, tokens_served_today`; absent provider facts are empty strings |
 | `POST /v1/services/NAME/up`, `.../down` | change the desired state (rewrites mux.yaml) |
 | `GET /v1/events?since=TS` | SSE: the recorded events since `TS`, then live ones (state changes, runs, stats, routes, job progress) |

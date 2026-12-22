@@ -69,6 +69,10 @@ func fakeShim(sc string) {
 	f := newFakeSvc()
 	auto := sc == "shimauto" || sc == "shim_noroute"
 	f.register(map[string]any{"kind": "shim", "slots": 2, "vision": true, "auto": auto})
+	if sc == "shim" {
+		f.send(map[string]any{"op": "desktops", "open": 1})
+		f.send(map[string]any{"op": "desktops", "open": 0})
+	}
 	var mu sync.Mutex
 	cancelled := map[string]chan struct{}{}
 	for {
