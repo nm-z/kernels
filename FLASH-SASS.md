@@ -101,6 +101,30 @@ both to 0.17526212. The selected final ID changes from 512 to 511 under
 the lower-ID tie rule. Reversing the scores in the second fixture keeps 511.
 Positive scaling preserves exact order but can introduce floating-point ties.
 
+FlashNext does not divide. `julia test/flashnext-cutoff.jl` runs its indexer
+kernels on the processor with both inputs. The scores have the recorded bits,
+and the dropped block is 511 in the first and 512 in the second, as in the
+pinned reference. The kept block has the larger score in exact arithmetic,
+by 8.5e-8. Dividing would drop 512 in both.
+
+The reference's own scores do not tie on these inputs. It ran with FP32 keys
+and got 0.17525652 and 0.17525654. Where a merge happens also depends on the
+backend: PyTorch 2.10.0 [divides on a processor](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cpu/BinaryOpsKernel.cpp#L188-L200)
+and [multiplies by the reciprocal on CUDA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/BinaryDivTrueKernel.cu#L36-L53).
+
+For equal scores `torch.topk` [guarantees no order](https://github.com/pytorch/pytorch/blob/v2.10.0/torch/_torch_docs.py#L11450-L11452).
+Its [CUDA kernel](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/TensorTopK.cu#L134-L172)
+takes the lower index first, as FlashNext does. Its [processor code](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/TopKImpl.h#L64-L69)
+uses `nth_element`. In the pinned `index-2052.npz`, 42 of 513 blocks score
+zero, and the reference dropped block 149 where the lower-ID rule drops 512.
+
+FlashNext averages, normalizes and rotates a block's keys in FP32 and stores
+them as FP16. The reference casts the average back to the type of the raw keys
+before the norm. In the [layer 3 replay](https://github.com/nm-z/kernels/blob/767c351/validation/issue22/review-20261021-original-layer3/indexer-cutoff-n2053/replay/n2053-indexer-replay.json)
+the largest error of a scaled score against FP64 was 2.7e-5 with an FP16 store
+and 3.0e-4 with the reference's casts to BF16. Every variant chose the same
+512 blocks.
+
 The [four-position logit comparison](https://github.com/nm-z/kernels/blob/77e0c2a/validation/issue11/independent/comparison/versus-historical-candidate.json)
 failed the declared limits. Maximum absolute error was 1.808 against 0.10
 and normalized RMS was 0.0928 against 0.01. The reference used the same

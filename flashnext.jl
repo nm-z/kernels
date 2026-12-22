@@ -1194,6 +1194,9 @@ function k_idx_prep!(iq::FPtr, ring::FPtr, pool::GPtr, ix::FPtr, qn::FPtr, kn::F
     return
 end
 # score[b] = sum_h relu(iq_h . pool_b), b < nv (one thread per block)
+# The model's reference (Transformers 8498ed4, modeling_qwen4_exp.py, Qwen4ExpTextQSAIndexer) divides this sum by
+# sqrt(128) before its topk. Not here: the factor is the same for every block, so it can only round two different scores
+# to one value and leave the choice to the tie rule. test/flashnext-cutoff.jl has two recorded inputs where it would.
 function k_idx_score!(score::FPtr, iq::FPtr, pool::GPtr, nv::Int32)
     b = gtid()
     qsh = CuStaticSharedArray(Float32, 512)
@@ -1218,6 +1221,7 @@ function k_idx_score!(score::FPtr, iq::FPtr, pool::GPtr, nv::Int32)
     return
 end
 # the k = min(nv, 512) best blocks (score descending, lower index first on ties) as ascending indices in sel
+# (torch.topk documents no order for equal scores: its CUDA kernel takes the lower index first too, its CPU code does not)
 # (one CTA of 1024 threads; radix select of the threshold over order-preserving keys, then a stable compaction)
 @inline okey(f::Float32) = (u = reinterpret(UInt32, f); (u & 0x80000000) != 0 ? ~u : u | 0x80000000)
 function k_idx_select!(sel::IPtr, score::FPtr, nv::Int32, kk::Int32)
