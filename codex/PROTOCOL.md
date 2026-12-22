@@ -45,7 +45,7 @@ ctx: 262144                        # engine, shim: context window broadcast to c
 efforts: [none, low, medium, high, xhigh]   # engine default; a shim takes every effort a client sends
 vision: false
 device: 4x Radeon Pro V340 (gfx900)   # the cards it needs, as lspci names them; without them it does not start
-needs: {gpu: {kind: gfx900, dies: 4, memory_mib: 6715, alone: true}}   # what it takes while it runs (below)
+needs: {gpu: {kind: gfx900, dies: 4, memory_mib: 7549, alone: true}}   # what it takes while it runs (below)
 command: [/usr/bin/julia, -t, "24", qwen3.8-27b.jl, --model, /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf]
 cwd: /data/models/q27
 env: {JULIA_DEPOT_PATH: /data/julia-depot}
