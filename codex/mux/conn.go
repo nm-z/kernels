@@ -152,6 +152,7 @@ type svcConn struct {
 	sem      chan struct{} // one token per request running at once
 	dead     chan struct{}
 	deadOnce sync.Once
+	read     chan struct{} // closed when its last line is read and acted on
 
 	wmu sync.Mutex
 
@@ -166,7 +167,7 @@ func newSvcConn(svc *Service, nc net.Conn, reg *msg) *svcConn {
 		svc: svc, nc: nc, kind: svc.kind, positions: reg.Positions, maxNew: reg.MaxNew, slots: reg.Slots, vision: reg.Vision,
 		auto: reg.Auto, dims: reg.Dims, maxBatch: reg.MaxBatch, device: reg.Device, title: reg.Title,
 		capacity: capacityFactsFromMessage(reg),
-		dead:     make(chan struct{}), runs: map[runID]*run{}, imgWait: map[string]chan int{},
+		dead:     make(chan struct{}), read: make(chan struct{}), runs: map[runID]*run{}, imgWait: map[string]chan int{},
 	}
 	switch c.kind {
 	case KindEmbed:
@@ -423,6 +424,8 @@ func (s *Server) handleConn(nc net.Conn) {
 		}
 	}
 	c := newSvcConn(svc, nc, &reg)
+	defer close(c.read)
+	p.addConn(c) // before the service is told: it may send its last line and exit at once
 	ack := map[string]any{"op": "registered"}
 	if svc.kind == KindEngine || svc.kind == KindShim {
 		ack["ctx"] = svc.cfg.Ctx

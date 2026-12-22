@@ -239,17 +239,18 @@ func (e *Service) wantUp() bool {
 	return e.desired
 }
 
-// fail asks the supervision loop to kill the service's process and mark it failed.
+// fail asks the supervision loop to kill the service's process and mark it failed. The reason goes first:
+// a process may exit as soon as its connection closes, and then the loop looks for a reason once.
 func (e *Service) fail(reason string) {
+	select {
+	case e.failReq <- reason:
+	default:
+	}
 	e.mu.Lock()
 	if e.conn != nil {
 		e.conn.close()
 	}
 	e.mu.Unlock()
-	select {
-	case e.failReq <- reason:
-	default:
-	}
 }
 
 // attach makes a registered connection the service's (it becomes up). The caller has sent `registered`.
@@ -553,8 +554,13 @@ func (e *Service) runOnce() (res runResult) {
 	e.stopping = false
 	e.jobRes = nil
 	e.progress = nil
+	// what came too late for the process before this one is not about this one
 	select {
 	case <-e.finishedCh:
+	default:
+	}
+	select {
+	case <-e.failReq:
 	default:
 	}
 	e.setStateLocked(StateStarting, "")
@@ -609,6 +615,14 @@ func (e *Service) runOnce() (res runResult) {
 	}
 	// the process is gone: nothing it started may stay
 	p.reap()
+	if stopWhy == "" { // it exited by itself: what it said last decides how it ended
+		p.readOut()
+		select {
+		case failWhy = <-e.failReq:
+			stopWhy = "fail"
+		default:
+		}
+	}
 	e.mu.Lock()
 	if e.conn != nil {
 		e.conn.close()

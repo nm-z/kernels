@@ -28,6 +28,7 @@ type proc struct {
 	logCl  bool
 	regAt  time.Time
 	exitAt time.Time
+	conns  []*svcConn // the connections it was told are registered
 }
 
 var unitUnsafe = regexp.MustCompile(`[^A-Za-z0-9:_.-]`)
@@ -184,6 +185,31 @@ func (p *proc) stop(s *Server) {
 	syscall.Kill(-p.pid, syscall.SIGKILL)
 	syscall.Kill(p.pid, syscall.SIGKILL)
 	<-p.exited
+}
+
+// readOutLimit is how long mux reads on after a process has exited. Its sockets are closed then, unless
+// something it started outside its process group holds one open.
+const readOutLimit = 2 * time.Second
+
+func (p *proc) addConn(c *svcConn) {
+	p.mu.Lock()
+	p.conns = append(p.conns, c)
+	p.mu.Unlock()
+}
+
+// readOut waits until every line the exited process has sent is read and acted on.
+func (p *proc) readOut() {
+	p.mu.Lock()
+	conns := p.conns
+	p.mu.Unlock()
+	limit := time.After(readOutLimit)
+	for _, c := range conns {
+		select {
+		case <-c.read:
+		case <-limit:
+			return
+		}
+	}
 }
 
 // reap kills what is left in the process group of an exited process.

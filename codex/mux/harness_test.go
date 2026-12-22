@@ -138,7 +138,9 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 		opts.MinBackoff = 200 * time.Millisecond
 	}
 	opts.KillGrace = 3 * time.Second
-	opts.Logf = t.Logf
+	if opts.Logf == nil {
+		opts.Logf = t.Logf
+	}
 	srv, err := New(opts)
 	if err != nil {
 		t.Fatal(err)

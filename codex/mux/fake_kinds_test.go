@@ -225,7 +225,7 @@ func fakeEmbed(sc string) {
 
 // fakeJob: finite work. Scenarios: job (0, 25, 50, 75 %, then finished), job_stall (one progress, then
 // silence), job_silent (never any progress), job_fail (finished with ok false), job_badpct, job_exit (exits
-// without finished), job_linger (finished, but the process stays).
+// without finished), job_linger (finished, but the process stays), job_quick (finished and gone at once).
 func fakeJob(sc string) {
 	f := newFakeSvc()
 	f.register(map[string]any{"kind": "job", "title": "backfill embeddings"})
@@ -242,6 +242,9 @@ func fakeJob(sc string) {
 		f.send(map[string]any{"op": "progress", "pct": pct, "detail": detail})
 	}
 	switch sc {
+	case "job_quick":
+		f.send(map[string]any{"op": "finished", "ok": true, "message": "nothing to do"})
+		os.Exit(0)
 	case "job_silent":
 		select {}
 	case "job_stall":
