@@ -68,10 +68,11 @@ jobs:
       - name: Run the tests
         run: make -k -j"$(nproc)" --output-sync=target "$JOB"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.job == 'tests'
+        if: always()
         with:
-          name: gpuq-cuda
-          path: build/gpuq-cuda
+          name: programs-${{ matrix.job }}
+          path: build/programs
+          if-no-files-found: ignore
           retention-days: 7
 
   # The runner that GPUQ_RUNNER names has gpuq and nothing else of this job: gpuq decides where the program runs.
@@ -86,7 +87,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: gpuq-cuda
+          pattern: programs-*
+          merge-multiple: true
           path: ${{ runner.temp }}/${{ github.run_id }}
       - name: Submit to the queue
         run: |
