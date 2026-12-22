@@ -261,27 +261,29 @@ isrec(l) = l != MTPL && (l + 1) % 4 != 0
 ridx(l) = 3 * (l ÷ 4) + l % 4                              # index among the DeltaNet layers
 aidx(l) = l ÷ 4                                            # index among the attention layers
 @inline silu(x) = x / (1.0f0 + exp(-x))
-const RED = 4                                              # wavefronts a 256-thread workgroup
-@inline function wgsum(v, red)                             # sum over a 256-thread workgroup (red: 4 shared floats)
+# A workgroup has 256 threads in RED waves of LANES lanes; a reduction or a shuffle of the card stays in one wave.
+const LANES = 64
+const RED = 256 ÷ LANES
+@inline wave(t) = t >> Int32(trailing_zeros(LANES))       # the wave of thread t in its workgroup
+@inline lead(t) = t & Int32(LANES - 1) == Int32(0)         # its first lane
+const SHIFTS = LANES == 64 ? Cint.((32, 16, 8, 4, 2, 1)) : Cint.((16, 8, 4, 2, 1))   # every lane reaches every other
+@inline lfold(op, a) = a
+@inline lfold(op, a, b, c...) = lfold(op, op(a, b), c...)
+# op over the waves' values red[o .. o + RED - 1] (0-based), in their order
+@inline overwaves(op, red, o = 0) = lfold(op, ntuple(w -> @inbounds(red[o+w]), Val(RED))...)
+@inline function wgsum(v, red)                             # sum over a 256-thread workgroup (red: RED shared floats)
     s = AMDGPU.Device.wfred(+, v); t = Int32(workitemIdx().x) - Int32(1)
     sync_workgroup()
-    t & Int32(63) == Int32(0) && @inbounds(red[(t>>6)+1] = s)
+    lead(t) && @inbounds(red[wave(t)+1] = s)
     sync_workgroup()
-    @inbounds red[1] + red[2] + red[3] + red[4]
+    overwaves(+, red)
 end
-@inline function wgsum2(a, b, red)                         # two sums at once (red: 8 shared floats)
+@inline function wgsum2(a, b, red)                         # two sums at once (red: 2RED shared floats)
     sa = AMDGPU.Device.wfred(+, a); sb = AMDGPU.Device.wfred(+, b); t = Int32(workitemIdx().x) - Int32(1)
     sync_workgroup()
-    t & Int32(63) == Int32(0) && @inbounds(begin red[(t>>6)+1] = sa; red[(t>>6)+5] = sb end)
+    lead(t) && @inbounds(begin red[wave(t)+1] = sa; red[wave(t)+RED+1] = sb end)
     sync_workgroup()
-    @inbounds (red[1] + red[2] + red[3] + red[4], red[5] + red[6] + red[7] + red[8])
-end
-@inline function wgmax(v, red)
-    s = AMDGPU.Device.wfred(max, v); t = Int32(workitemIdx().x) - Int32(1)
-    sync_workgroup()
-    t & Int32(63) == Int32(0) && @inbounds(red[(t>>6)+1] = s)
-    sync_workgroup()
-    @inbounds max(max(red[1], red[2]), max(red[3], red[4]))
+    (overwaves(+, red), overwaves(+, red, RED))
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -713,7 +715,7 @@ end
     st!(A.x, v0, ox); st!(A.x, v1, ox + 1)
     x0 = v0 * ld(w, k); x1 = v1 * ld(w, k + Int32(1)); st!(A.xt, x0, Int64(k) * P + p); st!(A.xt, x1, Int64(k + Int32(1)) * P + p)
     sq = AMDGPU.Device.wfred(+, v0 * v0 + v1 * v1)
-    tid() & Int32(63) == Int32(0) && atadd64(A.ssq + 8p, round(Int64, sq * 65536.0f0))
+    lead(tid()) && atadd64(A.ssq + 8p, round(Int64, sq * 65536.0f0))
     a = x0 + x1
     for sh in (Cint(1), Cint(2), Cint(4)); a += AMDGPU.Device.shfl_xor(a, sh); end
     c = a + AMDGPU.Device.shfl_xor(a, Cint(8))
@@ -727,7 +729,7 @@ end
     v = (set ? 0.0f0 : ld(A.x, ox)) + u
     st!(A.x, v, ox); xw = v * ld(w, k); st!(A.xt, xw, Int64(k) * P + p)
     sq = AMDGPU.Device.wfred(+, v * v)
-    tid() & Int32(63) == Int32(0) && atadd64(A.ssq + 8p, round(Int64, sq * 65536.0f0))
+    lead(tid()) && atadd64(A.ssq + 8p, round(Int64, sq * 65536.0f0))
     a = xw
     for sh in (Cint(1), Cint(2), Cint(4), Cint(8)); a += AMDGPU.Device.shfl_xor(a, sh); end
     c = a + AMDGPU.Device.shfl_xor(a, Cint(16))
@@ -841,16 +843,16 @@ function rec_ph!(A::KA, l::Int32, seq::Int32, P::Int32)
             Sb = reinterpret(LP{Float32}, slp(A, r, 4)) + 4 * (Int64(ri) * VHD * DK * DK)
             for j in 1:8; st!(Sb, s[j], so + j - 1); end
         end
-        # the slice's 16 rows: their sum (x16) and raw sum of squares; lanes 0, 16, 32, 48 hold a row each
+        # the slice's 16 rows: their sum (x16) and raw sum of squares; lanes 0, 16, .. of a wave hold a row each
         so2 = o * o; sg = g
-        so2 += AMDGPU.Device.shfl_xor(so2, Cint(16)); so2 += AMDGPU.Device.shfl_xor(so2, Cint(32))
-        sg += AMDGPU.Device.shfl_xor(sg, Cint(16)); sg += AMDGPU.Device.shfl_xor(sg, Cint(32))
+        so2 += AMDGPU.Device.shfl_xor(so2, Cint(16)); LANES == 64 && (so2 += AMDGPU.Device.shfl_xor(so2, Cint(32)))
+        sg += AMDGPU.Device.shfl_xor(sg, Cint(16)); LANES == 64 && (sg += AMDGPU.Device.shfl_xor(sg, Cint(32)))
         sync_workgroup()
-        (t & Int32(63)) == Int32(0) && (st!(red, so2, t >> Int32(6)); st!(red, sg, Int32(4) + (t >> Int32(6))))
+        lead(t) && (st!(red, so2, wave(t)); st!(red, sg, Int32(RED) + wave(t)))
         sync_workgroup()
         if t == Int32(0)
-            st!(A.x16, ld(red, 4) + ld(red, 5) + ld(red, 6) + ld(red, 7), Int64(8lv + q) * P + p)
-            st!(A.x16, ld(red, 0) + ld(red, 1) + ld(red, 2) + ld(red, 3), Int64(96 + 8lv + q) * P + p)
+            st!(A.x16, overwaves(+, red, RED), Int64(8lv + q) * P + p)
+            st!(A.x16, overwaves(+, red), Int64(96 + 8lv + q) * P + p)
         end
     end
     for j in 1:8; st!(Sp, s[j], so + j - 1); end
@@ -919,14 +921,18 @@ end
     end
 end
 @inline ld32b(p::LP{UInt8}, o) = unsafe_load(reinterpret(LP{UInt32}, p + o))
-@inline function wgred6(op, v::NTuple{6,Float32}, red)      # 6 reductions over the workgroup in one round
+@inline pairs2(op, a) = a
+@inline pairs2(op, a, b, c...) = pairs2(op, nextpairs(op, a, b, c...)...)
+@inline nextpairs(op) = ()
+@inline nextpairs(op, a, b, c...) = (op(a, b), nextpairs(op, c...)...)
+@inline function wgred6(op, v::NTuple{6,Float32}, red)      # 6 reductions over the workgroup in one round (red: 6RED floats)
     t = tid(); s = ntuple(h -> AMDGPU.Device.wfred(op, v[h]), Val(6))
     sync_workgroup()
-    if t & Int32(63) == Int32(0)
-        for h in 1:6; st!(red, s[h], (t >> Int32(6)) * Int32(6) + Int32(h - 1)); end
+    if lead(t)
+        for h in 1:6; st!(red, s[h], wave(t) * Int32(6) + Int32(h - 1)); end
     end
     sync_workgroup()
-    ntuple(h -> op(op(ld(red, h - 1), ld(red, h + 5)), op(ld(red, h + 11), ld(red, h + 17))), Val(6))
+    ntuple(h -> pairs2(op, ntuple(w -> ld(red, 6(w - 1) + h - 1), Val(RED))...), Val(6))
 end
 # attention input: rmsnorm and neox rope of the 6 query heads and of the key, then the rotation; the rotated queries
 # into qh (with their gates into gh), the key and the value quantized into the cache
@@ -997,7 +1003,7 @@ end
 # value sum) a head into ap
 function attn_ph!(A::KA, l::Int32, amax::Int32, seq::Int32, P::Int32, T)
     qs = T[1]; ps = T[2]                                    # the 6 rotated queries; the weights a head, the value norms
-    red = @ROCStaticLocalArray(Float32, 24, false); tb = @ROCStaticLocalArray(Float32, 24, false)
+    red = @ROCStaticLocalArray(Float32, 6RED, false); tb = @ROCStaticLocalArray(Float32, 24, false)
     t0 = memtime(); did = false; t = tid()
     t < Int32(16) && st!(tb, lm4(t), t); (t >= Int32(16) && t < Int32(24)) && st!(tb, lm3(t - Int32(16)), t)
     koff = Int64(aidx(l)) * A.maxctx * KVROW; S = asplits(A, amax, P); isc = 1.0f0 / (16.0f0 * sqrt(Float32(HD)))
@@ -1138,15 +1144,15 @@ function hmax_ph!(A::KA, seq::Int32, P::Int32, pfirst::Int32)
             lg > v && (v = lg; ix = r); did = true; r += nthr(A)
         end
         gen || continue
-        for sh in (Cint(32), Cint(16), Cint(8), Cint(4), Cint(2), Cint(1))
+        for sh in SHIFTS
             v2 = AMDGPU.Device.shfl_xor(v, sh); i2 = AMDGPU.Device.shfl_xor(ix, sh)
             (v2 > v || (v2 == v && i2 < ix)) && (v = v2; ix = i2)
         end
         sync_workgroup()
-        t & Int32(63) == Int32(0) && (st!(bv, v, t >> Int32(6)); st!(bi, ix, t >> Int32(6)))
+        lead(t) && (st!(bv, v, wave(t)); st!(bi, ix, wave(t)))
         sync_workgroup()
         if t == Int32(0)
-            for w in Int32(1):Int32(3)
+            for w in Int32(1):Int32(RED - 1)
                 (ld(bv, w) > v || (ld(bv, w) == v && ld(bi, w) < ix)) && (v = ld(bv, w); ix = ld(bi, w))
             end
             o = 2 * (Int64(wgid()) * DW + (p - pfirst))
