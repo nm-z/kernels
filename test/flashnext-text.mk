@@ -9,3 +9,8 @@ flashnext-layer:
 MEASURES += flashnext-text-gguf flashnext-text-original
 flashnext-text-gguf flashnext-text-original: flashnext-text-%:
 	$(JULIA) -t auto test/flashnext-text.jl $* $(OUT)
+
+# four layers of the GGUF to the last step, before a change of flashnext-text.jl takes the hours of a whole run
+MEASURES += flashnext-text-trial
+flashnext-text-trial:
+	$(JULIA) -t auto test/flashnext-text.jl gguf $(OUT) 4
