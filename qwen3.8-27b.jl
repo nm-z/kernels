@@ -1982,7 +1982,7 @@ end
 liveidle_state() = (k = zeros(Int, ND), cb = zeros(UInt64, ND), ce = zeros(UInt64, ND), busy = zeros(ND), t0 = zeros(UInt64, ND), buf = zeros(UInt64, 1 << 17))
 # a die's PCI address: Mux.powered forces its clocks high for a request's dispatch and back to auto between requests
 # (300 MHz, about 26 W a die); the level's file is writable by the wheel group on sentry, a udev rule
-pci(D::Die) = "0000:" * string(AMDGPU.HIP.properties(D.dev).pciBusID, base = 16, pad = 2) * ":00.0"
+pci(D::Die) = diename(D.dev)
 if !isdefined(Main, :DPMLOCK)
     const DPMLOCK = Ref(true)                              # dpm on | off
 end
