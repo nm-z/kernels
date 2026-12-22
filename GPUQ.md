@@ -7,17 +7,29 @@ See the [Flash-SASS measurements](FLASH-SASS.md) to interpret recordings from th
 
 ## Push checks
 
-Pushes to `master` run the mux compaction and event replay cases on a
-GitHub runner. The CUDA job runs when the repository variable
-`GPUQ_RUNNER` names a dedicated Linux x64 runner label. Without that
-variable GitHub marks the GPU job skipped.
+A push to any branch runs, on GitHub's own runners:
 
-The dispatcher needs a C compiler, CUDA headers and driver stubs under
-`CUDA_HOME` or `/opt/cuda`, jq, and noninteractive SSH access to Archy.
-Use an isolated runner with access limited to this job. The job copies
-one executable to Archy, submits it through `gpuq run` with a 30-second
-timeout, and removes it afterward. A passing run verifies all 64 output
-values. The queue label includes the commit, run ID and attempt number.
+- every Go test under `codex`, once plain and once with the race
+  detector. The tokenizer tests get the metadata of the served Qwen3.8
+  GGUF, without its tensors, and an LFM3 tokenizer that
+  `test/lfm3-gguf.jl` makes from the vendor's files. A test that skips
+  itself fails the run.
+- `codex/julia/test/runtests.jl`, which runs `Mux.jl` against a fake mux.
+- `test/flashnext-cutoff.jl`, which runs the indexer kernels of
+  `flashnext.jl` on the processor.
+- the build of `test/gpuq-cuda.c`.
+
+A push to `master` also runs that program on a card through GPUQ, when the
+repository variable `GPUQ_RUNNER` holds the label of a self-hosted Linux
+x64 runner. GitHub marks the job skipped without the variable. The runner
+needs `gpuq` and `jq` in its `PATH` and compiles nothing. The workflow
+names no machine: `gpuq run` decides where the program runs, which is
+the runner's own machine until nm-z/gpuq#122. The card has to be an NVIDIA
+one. A passing run verifies all 64 output values. The queue label includes
+the commit, run ID and attempt number.
+
+The other programs in `test` are tools, or they need a card, a model, a
+running engine or a desktop. No push runs them.
 
 ## Concurrent writers
 
