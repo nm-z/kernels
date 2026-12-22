@@ -8,76 +8,7 @@
 # PyTorch 2.10.0. That file divides the score by sqrt(128) before topk, and torch.topk promises no order among equal
 # values. The engine does not divide: a positive factor cannot reorder scores, but its rounding can make two equal.
 
-# ---- the kernels' names for a processor: a CTA is one task per thread, switched only where the kernel synchronises ----
-module Engine
-const FPtr = Ptr{Float32}; const GPtr = Ptr{UInt8}; const IPtr = Ptr{Int32}
-unsafe_load(p, i, ::Val) = Base.unsafe_load(p, i)
-unsafe_store!(p, v, i, ::Val) = Base.unsafe_store!(p, v, i)
-mutable struct CTA
-    block::Int32; blocks::Int32; threads::Int32; tid::Int   # tid: the running thread, 1-based
-    host::Task
-    at::Vector{Symbol}                                       # where each thread stopped: :run, :warp, :cta, :done
-    word::Matrix{UInt32}; turn::Vector{Int}                  # the shuffles' values, two generations; which is next
-    shared::Vector{Any}; nshared::Vector{Int}
-end
-const C = Ref{CTA}()
-struct Dim; x::Int32; end
-blockIdx() = Dim(C[].block); threadIdx() = Dim(C[].tid % Int32); blockDim() = Dim(C[].threads); gridDim() = Dim(C[].blocks)
-stop!(why) = (c = C[]; c.at[c.tid] = why; yieldto(c.host); nothing)
-sync_threads() = stop!(:cta)
-# lane l gets the value of lane src of its warp (its own where there is none, as the hardware's shuffles do)
-function shuffle(v::T, src) where {T}
-    c = C[]; t = c.tid; g = c.turn[t]; c.turn[t] = 3 - g
-    c.word[t, g] = reinterpret(UInt32, v)
-    stop!(:warp)
-    l = (t - 1) % 32; s = src(l); s = 0 <= s < 32 ? s : l
-    reinterpret(T, c.word[t-l+s, g])
-end
-shfl_xor_sync(_, v, o) = shuffle(v, l -> xor(l, Int(o)))
-shfl_up_sync(_, v, o) = shuffle(v, l -> l - Int(o))
-shfl_down_sync(_, v, o) = shuffle(v, l -> l + Int(o))
-# the n-th array a thread asks for is the CTA's n-th
-function CuStaticSharedArray(::Type{T}, n) where {T}
-    c = C[]; k = c.nshared[c.tid] += 1
-    k > length(c.shared) && push!(c.shared, zeros(T, n))
-    c.shared[k]::Vector{T}
-end
-# body() on every thread of every CTA
-function launch(body; threads, blocks)
-    for b in 1:blocks
-        c = C[] = CTA(b, blocks, threads, 1, current_task(), fill(:run, threads), zeros(UInt32, threads, 2), ones(Int, threads), Any[], zeros(Int, threads))
-        ts = [Task(() -> (body(); stop!(:done))) for _ in 1:threads]
-        while !all(==(:done), c.at)
-            for t in 1:threads
-                c.at[t] == :run && (c.tid = t; yieldto(ts[t]); istaskfailed(ts[t]) && throw(ts[t].result))
-            end
-            warps = [w for w in Iterators.partition(1:threads, 32) if all(t -> c.at[t] == :warp, w)]
-            for w in warps, t in w
-                c.at[t] = :run
-            end
-            isempty(warps) && all(==(:cta), c.at) && fill!(c.at, :run)
-            any(==(:run), c.at) || all(==(:done), c.at) || error("threads wait at different places: $(unique(c.at))")
-        end
-    end
-end
-# a launch's arrays start anew when one body runs a kernel several times
-again() = (sync_threads(); c = C[]; c.nshared[c.tid] = 0; nothing)
-
-const NAMES = (:FULL, :EPS, :ldf, :stf, :gtid, :wsum, :wsumseg, :bsum, :isum, :iscan, :okey, :rope_table, :k_idx_prep!, :k_idx_score!, :k_idx_select!)
-defname(x) = x isa Symbol ? x : !(x isa Expr) ? nothing : x.head == :macrocall ? defname(x.args[end]) :
-    x.head in (:function, :(=), :const, :call, :where, :(::)) ? defname(x.args[1]) : nothing
-device_ptr(x) = x   # Core.LLVMPtr{T,1}: a processor's Ptr{T}
-device_ptr(x::Expr) = x.head == :curly && x.args[1] == :(Core.LLVMPtr) ? :(Ptr{$(x.args[2])}) : Expr(x.head, map(device_ptr, x.args)...)
-function take_from(path)
-    found = Set{Symbol}()
-    for x in Meta.parseall(read(path, String); filename = path).args
-        n = defname(x)
-        n in NAMES && (push!(found, n); Core.eval(Engine, device_ptr(x)))
-    end
-    missing_ = setdiff(NAMES, found)
-    isempty(missing_) || error("$path defines no $(join(missing_, ", "))")
-end
-end
+include("cta.jl")
 
 # ---- the recorded inputs ----
 const D, NT, NV = 128, 2052, 513
@@ -121,7 +52,8 @@ function check(what, got, want)
 end
 bits(x) = string(reinterpret(UInt32, x); base = 16)
 
-Engine.take_from(isempty(ARGS) ? joinpath(@__DIR__, "..", "flashnext.jl") : ARGS[1])
+Engine.take_from(isempty(ARGS) ? joinpath(@__DIR__, "..", "flashnext.jl") : ARGS[1],
+    (:k_idx_prep!, :k_idx_score!, :k_idx_select!, :rope_table, :EPS))
 # (block 511's and 512's extra dim, their recorded unscaled scores, the block the reference dropped)
 for (i, a, b, s511, s512, ref) in ((0, 66, 65, "3ffdce81", "3ffdce82", 511), (1, 65, 66, "3ffdce82", "3ffdce81", 512))
     s, pool = Base.invokelatest(scores, a, b)

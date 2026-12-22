@@ -56,29 +56,7 @@ const PROMPT64 = Int32[248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 
 const CHOSEN = Int32[760, 1156, 16561, 264, 4145, 17248, 15673, 13, 14235, 4087, 25899, 13, 14235, 1534, 61446, 13]
 
 # ---- flashnext.jl's GGUF reader, weight formats, tokenizer and n-gram rows, as they stand there ----
-module Engine
-defname(x) = x isa Symbol ? x : !(x isa Expr) ? nothing : x.head == :macrocall ? defname(x.args[end]) : x.head == :struct ? defname(x.args[2]) :
-    x.head in (:function, :(=), :const, :call, :where, :(::), :curly, :(<:)) ? defname(x.args[1]) : nothing
-defnames(x) = x isa Expr && x.head == :(=) && x.args[1] isa Expr && x.args[1].head == :tuple ? x.args[1].args :
-    x isa Expr && x.head == :const ? defnames(x.args[1]) : Any[defname(x)]
-symbols!(s, x) = (x isa Symbol ? push!(s, x) : x isa Expr ? foreach(a -> symbols!(s, a), x.args) : nothing; s)
-# the definitions of roots and of everything they name, in the file's order (dl and off are variables of theirs)
-function take_from(path, roots)
-    defs = [(defnames(x), x) for x in Meta.parseall(read(path, String); filename = path).args if x isa Expr]
-    need = Set{Symbol}(); todo = collect(Symbol, roots)
-    while !isempty(todo)
-        n = pop!(todo)
-        (n in need || n in (:dl, :off)) && continue
-        push!(need, n)
-        for (ns, x) in defs
-            n in ns && append!(todo, symbols!(Set{Symbol}(), x))
-        end
-    end
-    for (ns, x) in defs
-        any(in(need), ns) && Core.eval(Engine, x)
-    end
-end
-end
+include("cta.jl")
 Engine.take_from(joinpath(@__DIR__, "..", "flashnext.jl"), (:gguf_open, :dequant_row!, :Tok, :encode, :ple_rows))
 
 # ---- bytes of public files ----
