@@ -166,6 +166,10 @@ reference in Float64. On random projections at positions 2,046 to 2,060:
 | Output, against the reference without INT8 and FP16 | off by at most 6.8e-3 |
 | Cached keys against the reference's, rounded the same way | 2 of 1,055,232 one step apart |
 
+On a real text's projections of layer 3, at positions 2,045 to 2,060 and 2,303,
+all 5,632 blocks are the reference's as well. The output is off by at most
+1.9e-7 with the same cache and 4.4e-3 without.
+
 Those two keys lie on the boundary between two INT8 steps. Give the reference
 the engine's cache when you compare outputs, or they add 1e-5 to 7e-5.
 

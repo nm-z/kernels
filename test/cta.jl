@@ -4,6 +4,8 @@
 # A CTA is one task per thread, switched only where the kernel synchronises; the CTAs run one after the other. Pointers
 # are Ptr. +, *, /, fma and sqrt round as on the card; exp is Julia's own and may differ in the last bits.
 module Engine
+# no huge pages (prctl PR_SET_THP_DISABLE): each task here has a stack of a few KB in use, which would take 2 MB of memory
+ccall(:prctl, Cint, (Cint, Culong, Culong, Culong, Culong), 41, 1, 0, 0, 0)
 unsafe_load(p, i = 1, ::Val = Val(1)) = Base.unsafe_load(p, i)
 unsafe_store!(p, v, i = 1, ::Val = Val(1)) = Base.unsafe_store!(p, v, i)
 mutable struct CTA
