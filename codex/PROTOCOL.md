@@ -178,17 +178,26 @@ reading its log.
 ### Request power measurements
 
 An instrumented engine emits `dpm` with the mux run ID in `data.run` and
-ordered arrays `dies` (PCI identifiers), `force` (read back from
-`power_dpm_force_performance_level`) and `sclk` (active graphics clock
-state numbers). Keep the die order fixed for a run. Read failures go in
-`data.error`. The phases in `data.phase` are
+one entry a card, in an order that stays the same for a run, in
+`dies` (PCI addresses), `force` (read back from
+`power_dpm_force_performance_level`), `sclk` (the graphics clock's active
+state in `pp_dpm_sclk`) and `top` (its highest state). State 0 is the lowest,
+and a clock in deep sleep, which the driver lists as `S:`, counts as 0. A
+failed reading goes in `data.error`. The phases in `data.phase` are
 
-- `before` before changing clocks
+- `before` before the clocks are forced high
 - `launch` immediately before the first kernel submission
-- `running` after submission and periodically until synchronization
-- `after` once all dies return to idle or the settling interval expires
+- `running` after submission, first once every card has reached its highest
+  state or 5 s have passed, then every 200 ms until synchronization
+- `after` once every card is back at auto in state 0 or 5 s have passed
 
-For Qwen3.8-27B set `KERNEL_DPM_TRACE=1` in the engine environment.
+The clock follows the level with a delay: a Radeon RX 550 took 0.3 s from
+state 0 to state 7 and 1.2 s back.
+
+`Mux.powered` in `codex/julia/Mux.jl` does all of it for a Julia engine on amdgpu
+cards: it forces the clocks high, sets them back however the run ends, and sends the
+readings when the engine's environment has `KERNEL_DPM_TRACE=1`.
+
 From the repository root on a machine with the patched Codex CLI,
 Konsole, kwin-mcp, Tesseract, bubblewrap and a Codex model catalog, run
 

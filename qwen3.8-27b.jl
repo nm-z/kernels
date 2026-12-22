@@ -1740,7 +1740,8 @@ end
 # position into lg, a die\x27s vocabulary rows). Returns each request\x27s tokens, each die\x27s (instruction, idle, wall)
 # seconds, and the prefill and decode seconds (die 0\x27s clock).
 # (ctl: zero the progress and cancel words 12 .. 15 too; chat zeroes them itself, before it can see an EOF)
-function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1, -1), ctl = true, audit = nothing)
+# (run: the mux run it is for, whose power readings Mux.powered sends)
+function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1, -1), ctl = true, run = nothing)
     dies = PE.dies; npos = mode == 1 ? min(PE.npos, NSCORE) : PE.npos; nr = length(reqs)
     1 <= nr <= NR || error("$nr requests: at most $NR at once")
     mc = minimum(s[1].maxctx for s in sts)
@@ -1758,13 +1759,7 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
     # every die its own 17 units
     R = PE.K[1].R; b0 = zeros(UInt32, 64); b0[4] = NLRUN[]; bs = BALST[]
     bs !== nothing && bs[1] == R ? (b0[BWD+1:BWD+NBW] = bs[2]) : (b0[BWD+1:BWD+8] .= R)
-	locked = DPMLOCK[]
-	dpm_sample(dies, audit, "before")
-	local res, tpre, tdec
-	observer = nothing
-	finished = audit === nothing ? nothing : Threads.Atomic{Bool}(false)
-	try
-		locked && dpm!(dies, "high")
+	res, tpre, tdec = Mux.powered(pci.(dies), run; high = DPMLOCK[]) do at; try
 		accts = Vector{UInt64}[]; ibs = ROCVector{Int32}[]   # accts: host views of fine-grained device memory (the kernels write them, liveidle reads them in place)
 		for d in 1:ND
 			AMDGPU.device!(dies[d].dev); K = PE.K[d]
@@ -1775,17 +1770,11 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
 			up!(K.sl, Int64[addr(getfield(sts[r][d], f)) for r in 1:nr for f in (:S, :ring, :kc, :vc, :S2, :ring2)]); up!(K.nem, zeros(Int32, NR))
 			ib = dev(inp); push!(ibs, ib)
 			A = kargs(PE.K, PE.hx, d, mc, a, ib, nr, mode, PE.nwg, lgs === nothing ? nothing : lgs[d], npos, rid; stops)
-			d == 1 && dpm_sample(dies, audit, "launch")
+			d == 1 && at(:launch)
 			@roc groupsize = 256 gridsize = PE.nwg maxthreads = 256 waves_per_eu = KWPE[] k_req!(A)
 		end
 		lock(() -> (LIVE[] = (accts = accts, dies = dies, n = 3 + 2nphase)), LIVELK)   # (liveidle reads them while the kernels run)
-		if audit !== nothing
-			dpm_sample(dies, audit, "running")
-			observer = Threads.@spawn while !finished[]
-				sleep(0.2)
-				finished[] || dpm_sample(dies, audit, "running")
-			end
-		end
+		at(:running)
 		for d in 1:ND; AMDGPU.device!(dies[d].dev); AMDGPU.synchronize(); end
 		lock(() -> (LIVE[] = nothing), LIVELK)
 		res = NTuple{3,Float64}[]; tpre = 0.0; tdec = 0.0
@@ -1802,16 +1791,10 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
 			push!(res, (ins, wall - ins, wall))
 			AMDGPU.HIP.hipFree(pointer(accts[d])); AMDGPU.unsafe_free!(ibs[d])
 		end
+		res, tpre, tdec
 	finally
-		finished === nothing || (finished[] = true)
 		lock(() -> (LIVE[] = nothing), LIVELK)
-		try
-			observer === nothing || wait(observer)
-		finally
-			locked && dpm!(dies, "auto")
-		end
-		dpm_sample(dies, audit, "after")
-	end
+	end; end
     ab = [(AMDGPU.device!(D.dev); Array(K.bar)[3]) for (D, K) in zip(dies, PE.K)]
     AMDGPU.device!(dies[1].dev); bh = Array(PE.K[1].bar); ACC[] = (Int(bh[17]), Int(bh[18]))
     any(!=(0), ab) && (error("persistent kernel aborted (a wait passed 10 s): $ab"))
@@ -1867,38 +1850,9 @@ function liveidle!(st)
     end
 end
 liveidle_state() = (k = zeros(Int, ND), cb = zeros(UInt64, ND), ce = zeros(UInt64, ND), busy = zeros(ND), t0 = zeros(UInt64, ND), buf = zeros(UInt64, 1 << 17))
-# a die's performance level (sysfs power_dpm_force_performance_level of its PCI device; writable by the wheel group
-# on sentry, a udev rule): forced high for a request's dispatch, auto between requests (300 MHz, about 26 W a die)
-dpmfile(D::Die) = (b = AMDGPU.HIP.properties(D.dev).pciBusID; "/sys/bus/pci/devices/0000:" * string(b, base = 16, pad = 2) * ":00.0/power_dpm_force_performance_level")
-dpm!(dies, lv) = foreach(D -> try write(dpmfile(D), lv) catch end, dies)
-
-# Optional measurements for test/dpm.go. Read back every die, including failed writes.
-function dpm_sample(dies, run, phase)
-	run === nothing && return
-	try
-		paths = dpmfile.(dies)
-		names = basename.(dirname.(paths))
-		function snapshot()
-			force = map(p -> strip(read(p, String)), paths)
-			clock = map(paths) do p
-				m = match(r"(?m)^\s*(\d+):[^\n]*\*", read(joinpath(dirname(p), "pp_dpm_sclk"), String))
-				m === nothing ? -1 : parse(Int, m[1])
-			end
-			force, clock
-		end
-		force, clock = snapshot()
-		if phase == "after"
-			deadline = time_ns() + 5_000_000_000
-			while (!all(==("auto"), force) || !all(iszero, clock)) && time_ns() < deadline
-				sleep(0.1)
-				force, clock = snapshot()
-			end
-		end
-		Mux.emit("dpm", :run => run, :phase => phase, :dies => names, :force => force, :sclk => clock)
-	catch e
-		Mux.emit("dpm", :run => run, :phase => phase, :error => sprint(showerror, e))
-	end
-end
+# a die's PCI address: Mux.powered forces its clocks high for a request's dispatch and back to auto between requests
+# (300 MHz, about 26 W a die); the level's file is writable by the wheel group on sentry, a udev rule
+pci(D::Die) = "0000:" * string(AMDGPU.HIP.properties(D.dev).pciBusID, base = 16, pad = 2) * ":00.0"
 if !isdefined(Main, :DPMLOCK)
     const DPMLOCK = Ref(true)                              # dpm on | off
 end
@@ -1984,7 +1938,7 @@ function pinit()
 end
 function serve(path, console)
     dies, g = load_engine(path)
-    dpm!(dies, "auto")                                    # (a previous engine killed mid-request left them forced high)
+    Mux.level!(pci.(dies), "auto")                         # (a previous engine killed mid-request left them forced high)
     SRV[] =(dies = dies, g = g, vocab = g.kv["tokenizer.ggml.tokens"], file = abspath(@__FILE__))
     SLOTS[] = [newstate(dies, MAXCTX) for _ in 1:NR]
     pinit()
@@ -2020,8 +1974,7 @@ function run!(r)
     for i in 1:nnew; unsafe_store!(outp, Int32(-1), i); end
     hw(i) = Ptr{UInt32}(PE.hx.c + PE.hx.out + 4i)         # host words: 13 cancel, 14 the prompt positions run
     for i in 12:15; unsafe_store!(hw(i), UInt32(0)); end
-	audit = get(ENV, "KERNEL_DPM_TRACE", "") == "1" ? r.id : nothing
-	job = Threads.@spawn request!(PE, [(ids, nnew)], SLOTS[][1:1], 0; stops, ctl = false, audit)
+	job = Threads.@spawn request!(PE, [(ids, nnew)], SLOTS[][1:1], 0; stops, ctl = false, run = r.id)
     n = 0; stopped = false
     function pump()
         new = Int[]
