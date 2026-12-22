@@ -3,10 +3,13 @@ package mux
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite" // pure Go: no cgo
@@ -54,9 +57,10 @@ type HubEvent struct {
 // NewHub makes a hub that records nothing.
 func NewHub() *Hub { return &Hub{subs: map[*Sub]struct{}{}} }
 
-// NewRecordingHub makes a hub that appends every event to the SQLite file at path.
-func NewRecordingHub(path string) (*Hub, error) {
-	l, last, err := openEventLog(path)
+// NewRecordingHub makes a hub that appends every event to the SQLite file at path. It is the only one that does: a
+// second one on the same file, in any process, is an error. logf hears of events that did not get into the file.
+func NewRecordingHub(path string, logf func(format string, args ...any)) (*Hub, error) {
+	l, last, err := openEventLog(path, logf)
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +119,16 @@ func (h *Hub) Seq() uint64 {
 	return h.seq
 }
 
+// Lost is how many published events did not get into events.db.
+func (h *Hub) Lost() uint64 {
+	if h.log == nil {
+		return 0
+	}
+	h.log.mu.Lock()
+	defer h.log.mu.Unlock()
+	return h.log.lost
+}
+
 // Replay returns the recorded events with a sequence number above after (and up to upTo, if not 0) whose
 // time is at or after since (if not ""). It waits for what was published so far to be written.
 func (h *Hub) Replay(since string, after, upTo uint64) ([]HubEvent, error) {
@@ -145,16 +159,58 @@ type logRow struct {
 }
 
 type eventLog struct {
+	path      string
+	lock      *os.File // held while this log may write
+	logf      func(format string, args ...any)
 	db        *sql.DB
 	in        chan logRow
 	done      chan struct{}
 	quit      chan struct{}
-	dropped   uint64
-	mu        sync.Mutex
 	closeOnce sync.Once
+
+	mu   sync.Mutex
+	lost uint64    // events that are not in the file
+	told uint64    // how many of them the last line in the log counted
+	at   time.Time // when that was
 }
 
-func openEventLog(path string) (*eventLog, uint64, error) {
+// lostEvery is how often the log hears of lost events while more get lost.
+const lostEvery = time.Minute
+
+// lockEvents takes the lock beside events.db. The mux that holds it numbers the rows; the kernel frees it when that
+// process ends, however it ends. (The lock is not on events.db: closing any descriptor of a file drops the locks that
+// SQLite holds on it.)
+func lockEvents(path string) (*os.File, error) {
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			err = errors.New("another mux writes to it; start this one with a state folder of its own (XDG_STATE_HOME)")
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func openEventLog(path string, logf func(format string, args ...any)) (*eventLog, uint64, error) {
+	lock, err := lockEvents(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s: %w", path, err)
+	}
+	l, last, err := openLockedLog(path, logf)
+	if err != nil {
+		lock.Close()
+		return nil, 0, err
+	}
+	l.lock = lock
+	go l.writer()
+	return l, last, nil
+}
+
+func openLockedLog(path string, logf func(format string, args ...any)) (*eventLog, uint64, error) {
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -176,20 +232,33 @@ func openEventLog(path string) (*eventLog, uint64, error) {
 		db.Close()
 		return nil, 0, fmt.Errorf("%s: %w", path, err)
 	}
-	l := &eventLog{db: db, in: make(chan logRow, 16384), done: make(chan struct{}), quit: make(chan struct{})}
-	go l.writer()
+	l := &eventLog{path: path, logf: logf, db: db, in: make(chan logRow, 16384), done: make(chan struct{}), quit: make(chan struct{})}
 	return l, uint64(last.Int64), nil
 }
 
-// add queues an event for the writer (never blocks: a full queue drops the event and counts it).
+// add queues an event for the writer (never blocks: a full queue loses the event).
 func (l *eventLog) add(r logRow) {
 	select {
 	case l.in <- r:
 	default:
-		l.mu.Lock()
-		l.dropped++
-		l.mu.Unlock()
+		l.lose(1, errors.New("the queue is full"))
 	}
+}
+
+// lose counts n events that did not get into the file. The log says so at once, then at most every lostEvery.
+func (l *eventLog) lose(n int, why error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lost += uint64(n)
+	if l.at.IsZero() || time.Since(l.at) >= lostEvery {
+		l.tell(why)
+	}
+}
+
+// tell writes the count to the log; l.mu is held.
+func (l *eventLog) tell(why error) {
+	l.told, l.at = l.lost, time.Now()
+	l.logf("%s: events lost since the start of mux: %d (%v)", l.path, l.lost, why)
 }
 
 // flush returns when everything added before it is committed.
@@ -212,6 +281,12 @@ func (l *eventLog) close() {
 		close(l.quit)
 		<-l.done
 		l.db.Close()
+		l.lock.Close()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.lost > l.told {
+			l.tell(errors.New("the count at its end"))
+		}
 	})
 }
 
@@ -270,18 +345,27 @@ func (l *eventLog) writer() {
 func (l *eventLog) write(rows []logRow) {
 	tx, err := l.db.Begin()
 	if err != nil {
+		l.lose(len(rows), err)
 		return
 	}
 	st, err := tx.Prepare(`INSERT INTO events(rowid, ts, service, run, type, json) VALUES(?,?,?,?,?,?)`)
 	if err != nil {
 		tx.Rollback()
+		l.lose(len(rows), err)
 		return
 	}
+	written := 0
 	for _, r := range rows {
-		st.Exec(r.seq, r.ts, r.service, r.run, r.typ, string(r.json))
+		if _, err := st.Exec(r.seq, r.ts, r.service, r.run, r.typ, string(r.json)); err != nil {
+			l.lose(1, err)
+			continue
+		}
+		written++
 	}
 	st.Close()
-	tx.Commit()
+	if err := tx.Commit(); err != nil {
+		l.lose(written, err)
+	}
 }
 
 func (l *eventLog) query(since string, after, upTo uint64) ([]HubEvent, error) {

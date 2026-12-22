@@ -119,11 +119,10 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror -I"$RUNNER_TEMP/$archive/include" test/gpuq-cuda.c \
             -L"$RUNNER_TEMP/$archive/lib/stubs" -lcuda -o gpuq-cuda
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: vars.GPUQ_RUNNER != ''
         with:
           name: gpuq-cuda
           path: gpuq-cuda
-          retention-days: 1
+          retention-days: 7
 
   # The runner that GPUQ_RUNNER names has gpuq and nothing else of this job: gpuq decides where the program runs.
   gpuq:

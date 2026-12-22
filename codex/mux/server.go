@@ -96,7 +96,7 @@ func New(o Options) (*Server, error) {
 	if db == "" {
 		db = filepath.Join(s.logDir, "events.db")
 	}
-	hub, err := NewRecordingHub(db)
+	hub, err := NewRecordingHub(db, s.logf)
 	if err != nil {
 		return nil, fmt.Errorf("events.db: %w", err)
 	}
