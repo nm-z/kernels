@@ -1,5 +1,7 @@
-// Run from the checkout with go run test/dpm.go -model qwen3.8-27b -dies 4 -out DIR.
-// The engine must publish the request's dpm events. See codex/PROTOCOL.md.
+// The one check that every engine passes: go run ./cmd/dpm -model qwen3.8-27b -dies 4 -out DIR (in codex).
+// Codex asks the engine twice, and the second request is cancelled. Around each, every die is in its lowest power
+// state, during it in its highest, and Codex's screen shows the progress. All of it takes under 4 minutes.
+// The engine must publish its runs' dpm events. See codex/PROTOCOL.md.
 package main
 
 import (
@@ -18,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,9 +96,10 @@ func start(ctx context.Context, home string) *desktop {
 	cmd := exec.CommandContext(ctx, "kwin-mcp", "--no-viewer")
 	cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+home+"/.config", "XDG_STATE_HOME="+home+"/.local/state",
 		"XDG_DATA_HOME="+home+"/.local/share", "XDG_CACHE_HOME="+home+"/.cache", "KDEHOME="+home+"/.kde")
-	cmd.WaitDelay = time.Second
 	in, e := cmd.StdinPipe()
 	check(e)
+	cmd.Cancel = in.Close // at the deadline kwin-mcp ends its session itself
+	cmd.WaitDelay = 5 * time.Second
 	out, e := cmd.StdoutPipe()
 	check(e)
 	cmd.Stderr = os.Stderr
@@ -109,7 +113,7 @@ func (d *desktop) open() {
 	r := d.call("session_start", obj{"width": 1360, "height": 760, "window_mode": "maximized", "security_keys": []string{}})
 	d.session = r["session_id"].(string)
 	d.dir = r["host_shared_dir"].(string)
-	require(regexp.MustCompile("^/tmp/kwin-mcp-[0-9]+-[0-9]+$").MatchString(d.dir), "unexpected kwin-mcp session directory")
+	require(regexp.MustCompile("^(/[A-Za-z0-9._-]+)+/kwin-mcp-[0-9]+-[0-9]+$").MatchString(d.dir), "unexpected kwin-mcp session directory")
 }
 
 func (d *desktop) picture(path string) {
@@ -119,7 +123,7 @@ func (d *desktop) picture(path string) {
 	check(os.WriteFile(path, png, 0600))
 }
 
-func (d *desktop) launch(model, base, catalog string) {
+func (d *desktop) launch(model, effort, base, catalog, codex string) {
 	b, e := os.ReadFile(catalog)
 	check(e)
 	var cat struct{ Models []obj }
@@ -136,18 +140,37 @@ func (d *desktop) launch(model, base, catalog string) {
 	spec["display_name"] = model
 	spec["description"] = "Local kernel"
 	spec["model_messages"] = obj{"instructions_template": "Answer directly. Do not use tools."}
+	spec["default_reasoning_level"] = effort
+	spec["supported_reasoning_levels"] = []obj{{"effort": effort, "description": "For the measurement"}}
+	spec["include_skills_usage_instructions"] = false
+	spec["include_plugin_usage_instructions"] = false
 	b, e = json.Marshal(obj{"models": []obj{spec}})
 	check(e)
 	c := d.dir + "/client"
 	check(os.MkdirAll(c+"/run", 0700))
 	check(os.MkdirAll(d.dir+"/sample", 0700))
 	check(os.WriteFile(c+"/models.json", b, 0600))
+	// Without the tools that the answer does not need, the request fits an engine that holds 4,096 positions.
+	// codex_tui is the group of tools that Codex's own screen adds.
 	conf := fmt.Sprintf(`model = %q
 model_provider = "mux"
 model_catalog_json = %q
 check_for_update_on_startup = false
 approval_policy = "never"
 sandbox_mode = "read-only"
+web_search = "disabled"
+include_permissions_instructions = false
+[features]
+goals = false
+multi_agent = false
+plugins = false
+view_image = false
+[skills]
+include_instructions = false
+bundled = { enabled = false }
+[mcp_servers.codex_tui]
+command = "true"
+enabled = false
 [model_providers.mux]
 name = "mux"
 base_url = %q
@@ -164,11 +187,12 @@ trust_level = "trusted"
 	check(os.WriteFile(c+"/config.toml", []byte(conf), 0600))
 	// The terminal sees an empty project and a fresh Codex home. No account,
 	// project files, production daemon or external tool services are mounted.
-	cmd := fmt.Sprintf("konsole --hold --nofork -e /usr/bin/env -i PATH=/usr/bin TERM=xterm-256color LANG=C.UTF-8 "+
+	// The large letters are for the OCR, which misreads digits at Konsole's own size.
+	cmd := fmt.Sprintf("konsole -p Font=monospace,16 --hold --nofork -e /usr/bin/env -i PATH=/usr/bin TERM=xterm-256color LANG=C.UTF-8 "+
 		"USER=codex LOGNAME=codex SHELL=/bin/bash HOME=%[1]s CODEX_HOME=%[1]s XDG_RUNTIME_DIR=%[1]s/run "+
 		"/usr/bin/bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc --ro-bind /usr /usr --ro-bind /etc /etc "+
 		"--symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin --dev /dev --proc /proc --tmpfs /tmp "+
-		"--bind %[1]s %[1]s --ro-bind %[2]s/sample /sample --chdir /sample /usr/bin/codex --no-daemon -C /sample", c, d.dir)
+		"--bind %[1]s %[1]s --ro-bind %[2]s/sample /sample --ro-bind %[3]s /codex --chdir /sample /codex --no-daemon -C /sample", c, d.dir, codex)
 	d.call("launch_app", obj{"command": cmd, "expect_window": true, "window_timeout_seconds": 10})
 }
 
@@ -183,12 +207,13 @@ func ocr(ctx context.Context, path string) string {
 type sample struct {
 	Run, Phase, Error string
 	Dies, Force       []string
-	Sclk              []*int
+	Sclk, Top         []*int
+	Time              string
 }
 type event struct {
-	Service, Run, Response, Status, Event string
-	Data                                  sample
-	at                                    time.Time
+	Service, Run, Response, Status, Event, Time string
+	Data                                        sample
+	at                                          time.Time
 }
 type progress struct {
 	Type, Phase string
@@ -200,6 +225,7 @@ type progress struct {
 type audit struct {
 	sync.Mutex
 	model   string
+	asked   string
 	events  []event
 	resp    string
 	live    []progress
@@ -239,6 +265,7 @@ func (a *audit) listen(body io.ReadCloser) {
 		}
 		a.Lock()
 		e.at = time.Now()
+		e.Data.Time = e.Time
 		a.events = append(a.events, e)
 		a.changed()
 		a.Unlock()
@@ -257,10 +284,31 @@ func (a *audit) changed() {
 	}
 }
 
-var prompt = "Reply only with the number of distinct letters in this list. " + strings.Repeat("x y z ", 1000)
+// ask makes text the one prompt that is let through, and forgets the request before it.
+func (a *audit) ask(text string) {
+	a.Lock()
+	defer a.Unlock()
+	a.asked, a.resp, a.live = text, "", nil
+}
 
-// Only the measurement prompt goes to the local engine. Codex can send a
-// second, unrelated request to generate the conversation title.
+type message struct {
+	Role    string
+	Content []struct{ Text string }
+}
+
+// asks says whether the conversation ends with the prompt.
+func asks(input []message, prompt string) bool {
+	last := ""
+	for _, m := range input {
+		if m.Role == "user" && len(m.Content) > 0 {
+			last = m.Content[len(m.Content)-1].Text
+		}
+	}
+	return strings.TrimSpace(last) == strings.TrimSpace(prompt)
+}
+
+// Only the measurement prompts go to the local engine. Codex can send an
+// unrelated request to generate the conversation title.
 func (a *audit) forward(base string, w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" || r.URL.Path != "/v1/responses" {
 		http.NotFound(w, r)
@@ -273,24 +321,16 @@ func (a *audit) forward(base string, w http.ResponseWriter, r *http.Request) {
 	}
 	var request struct {
 		Model string
-		Input []struct {
-			Role    string
-			Content []struct{ Text string }
-		}
+		Input []message
 	}
 	if json.Unmarshal(body, &request) != nil {
 		http.Error(w, "invalid request", 400)
 		return
 	}
-	primary := false
-	for _, item := range request.Input {
-		for _, part := range item.Content {
-			if item.Role == "user" && strings.TrimSpace(part.Text) == strings.TrimSpace(prompt) {
-				primary = true
-			}
-		}
-	}
-	if request.Model != a.model || !primary {
+	a.Lock()
+	asked := a.asked
+	a.Unlock()
+	if request.Model != a.model || !asks(request.Input, asked) {
 		http.Error(w, "only accepting the measurement prompt", http.StatusBadRequest)
 		return
 	}
@@ -391,7 +431,7 @@ func (s state) validate(n int, complete bool) {
 	seen := map[string]bool{}
 	for _, p := range s.samples {
 		require(p.Error == "", p.Error)
-		require(len(p.Dies) == n && len(p.Force) == n && len(p.Sclk) == n, "incomplete die measurements")
+		require(len(p.Dies) == n && len(p.Force) == n && len(p.Sclk) == n && len(p.Top) == n, "incomplete die measurements")
 		switch p.Phase {
 		case "before":
 			require(phase == "", "unexpected initial sample")
@@ -406,17 +446,21 @@ func (s state) validate(n int, complete bool) {
 		}
 		phase = p.Phase
 		for i, bdf := range p.Dies {
-			require(p.Sclk[i] != nil, "missing clock level for "+bdf)
-			clock := *p.Sclk[i]
+			require(p.Sclk[i] != nil && p.Top[i] != nil && *p.Top[i] > 0, "missing clock levels for "+bdf)
+			clock, top := *p.Sclk[i], *p.Top[i]
+			read := fmt.Sprintf("%s %s: %s sclk %d of %d", bdf, phase, p.Force[i], clock, top)
 			require(bdf != "" && bdf == s.samples[0].Dies[i], "die list changed")
 			if phase == "before" {
 				require(!seen[bdf], "duplicate die "+bdf)
 				seen[bdf] = true
 			}
-			if phase == "before" || phase == "after" {
-				require(p.Force[i] == "auto" && clock == 0, fmt.Sprintf("%s %s: %s sclk %d", bdf, phase, p.Force[i], clock))
-			} else {
-				require(p.Force[i] == "high" && clock >= 0, fmt.Sprintf("%s %s: %s sclk %d", bdf, phase, p.Force[i], clock))
+			switch phase {
+			case "before", "after":
+				require(p.Force[i] == "auto" && clock == 0, read)
+			case "launch": // the clock is on its way up
+				require(p.Force[i] == "high", read)
+			case "running":
+				require(p.Force[i] == "high" && clock == top, read)
 			}
 		}
 	}
@@ -427,8 +471,11 @@ func (s state) validate(n int, complete bool) {
 
 var speed = regexp.MustCompile(`(?i)\b(?:prefill\s+([0-9]+)\s*/\s*([0-9]+)|decode\s+([0-9]+)\s+tok\b)`)
 
+// digits undoes how Tesseract reads a slashed zero, and Codex's grouping.
+var digits = strings.NewReplacer(",", "", "@", "0", "©", "0", "®", "0")
+
 func matches(text string, live []progress) bool {
-	for _, m := range speed.FindAllStringSubmatch(strings.ReplaceAll(text, ",", ""), -1) {
+	for _, m := range speed.FindAllStringSubmatch(digits.Replace(text), -1) {
 		for _, p := range live {
 			if p.Phase == "prefill" && p.Prefill.Done > 0 && m[1] == strconv.Itoa(p.Prefill.Done) && m[2] == strconv.Itoa(p.Prefill.Total) {
 				return true
@@ -448,26 +495,134 @@ func get(ctx context.Context, path string) io.ReadCloser {
 	require(resp.StatusCode == 200, fmt.Sprintf("mux returned HTTP %d for %s", resp.StatusCode, path))
 	return resp.Body
 }
+
+// lowest is the least reasoning the engine offers.
+func lowest(efforts []string) string {
+	for _, e := range []string{"none", "minimal", "low", "medium", "high", "xhigh"} {
+		if slices.Contains(efforts, e) {
+			return e
+		}
+	}
+	panic("the engine offers no reasoning effort that Codex knows")
+}
+
+// Codex shows the progress until the answer's first letters arrive. The first prompt is long enough
+// to be seen in the prefill at up to about 1,000 tok/s; a faster engine is asked with an effort that reasons,
+// and seen in the decode. Together with Codex's own part it takes under 3,000 positions. The second
+// goes on in the same conversation.
+var requests = []struct{ name, prompt, shown, status string }{
+	{"finished", "Ignore the letters. Count from 1 to 200. " + strings.Repeat("x y z ", 400), "pasted", "done"},
+	{"cancelled", "Once more: count from 1 to 200.", "once more", "cancelled"},
+}
+
+type observation struct {
+	Request, Run, Status string
+	Dies                 []sample
+	Stats                []progress
+}
+
+// request types one prompt into Codex and follows its run to the end: a picture before it, one whose
+// progress is the run's own, and one after it. A run that is to be cancelled gets Escape once its progress was seen.
+func (d *desktop) request(ctx context.Context, a *audit, n int, name, prompt, shown, status string, output func(string) string) observation {
+	a.ask(prompt)
+	d.call("clipboard_write", obj{"target": "session", "text": prompt})
+	d.call("keyboard_key", obj{"key": "ctrl+shift+v"})
+	ready := time.Now().Add(8 * time.Second)
+	for {
+		d.picture(output(name + "-before.png"))
+		if strings.Contains(strings.ToLower(ocr(ctx, output(name+"-before.png"))), shown) {
+			break
+		}
+		require(time.Now().Before(ready), "Codex did not receive the isolated prompt")
+	}
+	d.call("keyboard_key", obj{"key": "Return"})
+	var captured time.Time
+	startTimeout := time.After(20 * time.Second)
+	lastRead := 0
+	for {
+		select {
+		case <-ctx.Done():
+			panic("request deadline exceeded")
+		case <-startTimeout:
+			if a.current().run == "" {
+				d.picture(output(name + "-startup.png"))
+				panic("no matching mux run")
+			}
+		case <-a.updates:
+		}
+		s := a.current()
+		if s.run == "" {
+			continue
+		}
+		if s.status != "" {
+			// Codex takes the next prompt once its screen no longer offers to interrupt this one
+			ready := time.Now().Add(8 * time.Second)
+			for {
+				d.picture(output(name + "-after.png"))
+				if !strings.Contains(strings.ToLower(ocr(ctx, output(name+"-after.png"))), "to interrupt") {
+					break
+				}
+				require(time.Now().Before(ready), "Codex still shows the run after its end")
+			}
+			seen := observation{name, s.run, s.status, s.samples, s.trace}
+			data, e := json.MarshalIndent(seen, "", "\t")
+			check(e)
+			check(os.WriteFile(output(name+".json"), data, 0600))
+			s.validate(n, true)
+			require(s.status == status, "unexpected run status "+s.status)
+			require(!captured.IsZero() && captured.Before(s.end), "no matching Codex progress frame during the run")
+			return seen
+		}
+		s.validate(n, false)
+		if !captured.IsZero() || len(s.samples) < 3 || !s.end.IsZero() || len(s.trace) == lastRead {
+			continue
+		}
+		lastRead = len(s.trace)
+		d.picture(output(name + "-during.png"))
+		at := time.Now()
+		text := ocr(ctx, output(name+"-during.png"))
+		check(os.WriteFile(output(name+"-during.txt"), []byte(text), 0600))
+		if matches(text, a.current().trace) {
+			captured = at
+			if status == "cancelled" {
+				d.call("keyboard_key", obj{"key": "Escape"})
+			}
+		}
+	}
+}
+
 func run() {
 	began := time.Now()
 	base := flag.String("mux", "http://127.0.0.1:18100", "mux base URL")
 	model := flag.String("model", "", "registered local engine")
 	count := flag.Int("dies", 0, "expected number of dies")
 	dir := flag.String("out", "", "new evidence directory")
-	stop := flag.Bool("cancel", false, "cancel once progress is visible")
 	home, e := os.UserHomeDir()
 	check(e)
 	catalog := flag.String("catalog", filepath.Join(home, ".codex/model-catalogs/all-visible.json"), "model catalog")
+	effort := flag.String("effort", "", "reasoning effort (default: the engine's lowest)")
+	codex := flag.String("codex", "codex", "Codex program that shows mux's progress")
 	flag.Parse()
 	require(*model != "" && *dir != "" && *count > 0, "need -model, -dies and -out")
 	u, e := url.Parse(*base)
 	check(e)
 	require(u.Scheme == "http" && u.User == nil && u.Host != "" && u.Path == "" && u.RawQuery == "" && u.Fragment == "", "use the mux HTTP origin")
+	program, e := exec.LookPath(*codex)
+	check(e)
+	program, e = filepath.EvalSymlinks(program)
+	check(e)
+	program, e = filepath.Abs(program)
+	check(e)
 	ctx, cancel := context.WithTimeout(context.Background(), 230*time.Second)
 	defer cancel()
 	check(os.Mkdir(*dir, 0700))
 	output := func(name string) string { return filepath.Join(*dir, name) }
-	var catalogResp struct{ Data []struct{ ID, Kind string } }
+	var catalogResp struct {
+		Data []struct {
+			ID, Kind string
+			Efforts  []string
+		}
+	}
 	conn := get(ctx, *base+"/v1/models")
 	check(json.NewDecoder(conn).Decode(&catalogResp))
 	conn.Close()
@@ -475,6 +630,10 @@ func run() {
 	for _, m := range catalogResp.Data {
 		if m.ID == *model && m.Kind == "engine" {
 			engine = true
+			if *effort == "" {
+				*effort = lowest(m.Efforts)
+			}
+			require(slices.Contains(m.Efforts, *effort), "the engine does not offer the effort "+*effort)
 		}
 	}
 	require(engine, "requested model is not a local mux engine")
@@ -490,75 +649,21 @@ func run() {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.forward(*base, w, r) }))
 	defer srv.Close()
 	defer srv.CloseClientConnections()
-	d.launch(*model, srv.URL, *catalog)
-	before := output("before.png")
+	d.launch(*model, *effort, srv.URL, *catalog, program)
 	ready := time.Now().Add(18 * time.Second)
 	for {
-		d.picture(before)
-		screen := strings.ToLower(ocr(ctx, before))
-		if strings.Contains(screen, "codex") && (strings.Contains(screen, "model") || strings.Contains(screen, "shortcuts")) {
+		d.picture(output("start.png"))
+		screen := strings.ToLower(ocr(ctx, output("start.png")))
+		if strings.Contains(screen, "codex") && (strings.Contains(screen, "do anything") || strings.Contains(screen, "shortcuts")) {
 			break
 		}
 		require(time.Now().Before(ready), "Codex did not reach its input screen")
 		time.Sleep(250 * time.Millisecond)
 	}
 	go a.listen(get(ctx, *base+"/v1/events"))
-	d.call("clipboard_write", obj{"target": "session", "text": prompt})
-	d.call("keyboard_key", obj{"key": "ctrl+shift+v"})
-	ready = time.Now().Add(8 * time.Second)
-	for {
-		d.picture(before)
-		if strings.Contains(strings.ToLower(ocr(ctx, before)), "pasted") {
-			break
-		}
-		require(time.Now().Before(ready), "Codex did not receive the isolated prompt")
-	}
-	d.call("keyboard_key", obj{"key": "Return"})
-	var captured time.Time
-	startTimeout := time.After(20 * time.Second)
-	lastRead := 0
-	for {
-		select {
-		case <-ctx.Done():
-			panic("request deadline exceeded")
-		case <-startTimeout:
-			if a.current().run == "" {
-				d.picture(output("startup.png"))
-				panic("no matching mux run")
-			}
-		case <-a.updates:
-		}
-		s := a.current()
-		if s.run == "" {
-			continue
-		}
-		if s.status != "" {
-			d.picture(output("after.png"))
-			data, e := json.MarshalIndent(obj{"model": *model, "run": s.run, "status": s.status, "dies": s.samples, "stats": s.trace}, "", "\t")
-			check(e)
-			check(os.WriteFile(output("observations.json"), data, 0600))
-			s.validate(*count, true)
-			require(s.status == "done" && !*stop || s.status == "cancelled" && *stop, "unexpected run status "+s.status)
-			require(!captured.IsZero() && captured.Before(s.end), "no matching Codex progress frame during the run")
-			fmt.Println(*model, s.run, s.status, len(s.samples), "readings", time.Since(began).Round(time.Millisecond))
-			return
-		}
-		s.validate(*count, false)
-		if !captured.IsZero() || len(s.samples) < 3 || !s.end.IsZero() || len(s.trace) == lastRead {
-			continue
-		}
-		lastRead = len(s.trace)
-		frame := output("during.png")
-		d.picture(frame)
-		at := time.Now()
-		text := ocr(ctx, frame)
-		check(os.WriteFile(output("during.txt"), []byte(text), 0600))
-		if matches(text, a.current().trace) {
-			captured = at
-			if *stop {
-				d.call("keyboard_key", obj{"key": "Escape"})
-			}
-		}
+	for _, q := range requests {
+		o := d.request(ctx, a, *count, q.name, q.prompt, q.shown, q.status, output)
+		fmt.Println(*model, o.Run, o.Status, len(o.Dies), "readings", time.Since(began).Round(time.Millisecond))
 	}
 }
 func main() {
