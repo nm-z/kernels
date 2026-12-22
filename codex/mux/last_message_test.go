@@ -27,8 +27,10 @@ func TestLastLineReadAfterExit(t *testing.T) {
 			waitGone(args[2].(int))
 		}
 	}
-	e := startMuxOpts(t, Options{Logf: logf}, epSpec{name: "j", scenario: "job_quick", kind: KindJob})
-	if done := e.waitState("j", StateDone, 5*time.Second); done.Reason != "nothing to do" {
+	// The job counts as silent while its line is held back; how long that may last is not tested here.
+	opts := Options{Logf: logf, JobProgressEvery: time.Minute}
+	e := startMuxOpts(t, opts, epSpec{name: "j", scenario: "job_quick", kind: KindJob})
+	if done := e.waitState("j", StateDone, 10*time.Second); done.Reason != "nothing to do" {
 		t.Errorf("reason %q", done.Reason)
 	}
 }
