@@ -28,7 +28,7 @@ type proc struct {
 	logCl  bool
 	regAt  time.Time
 	exitAt time.Time
-	conns  []*svcConn // the connections it was told are registered
+	conns  []*svcConn // its registered connections, also closed ones
 }
 
 var unitUnsafe = regexp.MustCompile(`[^A-Za-z0-9:_.-]`)
