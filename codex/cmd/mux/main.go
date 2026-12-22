@@ -373,7 +373,11 @@ func printServices(all []hostServices) {
 			if t, err := time.Parse(time.RFC3339, e.Since); err == nil {
 				since = age(time.Since(t))
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%d\t%s\t%s\n", h.Host, e.Name, e.Kind, shownState(e.State), e.PID,
+			state := shownState(e.State)
+			if e.Broken != "" {
+				state = "broken"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%d\t%s\t%s\n", h.Host, e.Name, e.Kind, state, e.PID,
 				humanCtx(e.Ctx), e.Slots, since, deviceOn(h.Host, e.Device))
 		}
 	}
