@@ -252,3 +252,55 @@ func TestEventLogPersistsAndContinues(t *testing.T) {
 		t.Errorf("after reopen: %v", evs)
 	}
 }
+
+// Two muxes on one events.db: every event of each mux that starts is in the file, and one that does not start says
+// which file it is about.
+func TestTwoMuxesOneEventsDB(t *testing.T) {
+	dir := shortDir(t)
+	path := filepath.Join(dir, "events.db")
+	open := func() (*Server, error) {
+		cfg := &Config{Listen: "127.0.0.1:0", Socket: filepath.Join(dir, "s.sock")}
+		return New(Options{Config: cfg, LogDir: dir, EventsDB: path, Logf: t.Logf})
+	}
+	first, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	muxes := []*Server{first}
+	second, err := open()
+	if err == nil {
+		muxes = append(muxes, second)
+	} else if !strings.Contains(err.Error(), path) {
+		t.Errorf("the second mux ended with %q, which does not name %s", err, path)
+	}
+	missing := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		for j, m := range muxes {
+			run := "mux" + strconv.Itoa(j+1) + "-r" + strconv.Itoa(i)
+			m.Hub().Publish("run.end", map[string]any{"service": "s", "run": run})
+			missing[run] = true
+		}
+	}
+	for _, m := range muxes {
+		m.Shutdown()
+	}
+
+	// the file is free again, and holds them all
+	next, err := open()
+	if err != nil {
+		t.Fatalf("after the others ended: %v", err)
+	}
+	defer next.Shutdown()
+	evs, err := next.Hub().Replay("", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		var m struct{ Run string }
+		json.Unmarshal(ev.Data, &m)
+		delete(missing, m.Run)
+	}
+	if len(missing) > 0 {
+		t.Errorf("not in the file: %v", missing)
+	}
+}
