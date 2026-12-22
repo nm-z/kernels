@@ -64,7 +64,7 @@ func (f *fakeSvc) read() (map[string]any, []byte) {
 // ---- shim -----------------------------------------------------------------------------------------------------
 
 // fakeShim: a provider over the network. Scenarios: shim, shimauto, shim_nottft, shim_noroute, shim_hang,
-// shim_error, shim_summary (answers a compaction prompt).
+// shim_error, shim_summary (answers a compaction prompt), shim_models (describes a model until its first run).
 func fakeShim(sc string) {
 	f := newFakeSvc()
 	auto := sc == "shimauto" || sc == "shim_noroute"
@@ -72,6 +72,10 @@ func fakeShim(sc string) {
 	if sc == "shim" {
 		f.send(map[string]any{"op": "desktops", "open": 1})
 		f.send(map[string]any{"op": "desktops", "open": 0})
+	}
+	if sc == "shim_models" {
+		f.send(map[string]any{"op": "models", "models": []string{"a/one", "b/two"}, "model_info": map[string]any{
+			"a/one": map[string]any{"description": "Free.", "trains_on_prompts": true}}})
 	}
 	var mu sync.Mutex
 	cancelled := map[string]chan struct{}{}
@@ -118,6 +122,12 @@ func fakeShimRun(f *fakeSvc, sc, id string, cancel chan struct{}) {
 		f.send(map[string]any{"op": "done", "id": id, "input_tokens": in, "output_tokens": out})
 	}
 	switch sc {
+	case "shim_models":
+		f.send(map[string]any{"op": "models", "models": []string{"a/one", "b/two"}})
+		f.send(map[string]any{"op": "ttft", "id": id, "ms": 5})
+		d("content", "ok")
+		done(1, 1)
+		return
 	case "shim_error":
 		f.send(map[string]any{"op": "error", "id": id, "message": "provider said 429"})
 		return
