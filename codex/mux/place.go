@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,10 +33,11 @@ type Needs struct {
 
 // GPUNeeds are the graphics dies a service takes. A card with two of them counts twice.
 type GPUNeeds struct {
-	Kind      string `yaml:"kind" json:"kind,omitempty"` // as dsh names it, gfx900 for example
-	Dies      int    `yaml:"dies" json:"dies"`           // 1 when it is left out
-	MemoryMiB int    `yaml:"memory_mib" json:"memory_mib,omitempty"`
-	Alone     bool   `yaml:"alone" json:"alone,omitempty"` // nobody else may use these dies
+	Kind      string   `yaml:"kind" json:"kind,omitempty"` // as dsh names it, gfx900 for example
+	Dies      int      `yaml:"dies" json:"dies"`           // 1 when it is left out
+	MemoryMiB int      `yaml:"memory_mib" json:"memory_mib,omitempty"`
+	Alone     bool     `yaml:"alone" json:"alone,omitempty"`  // nobody else may use these dies
+	FreeShare *float64 `yaml:"-" json:"free_share,omitempty"` // how much of a die has to be free, 0 to 1; dsh asks nine tenths for alone
 }
 
 // UnmarshalYAML refuses a word it does not know: a misspelled need would be a promise that nobody checks.
@@ -132,16 +135,99 @@ func (s *Server) findPlace(name string, needs Needs, on string) (*grant, error) 
 	return g, nil
 }
 
-// place finds where the service may start. When nobody gives places, that is here, unless this machine lacks what the
-// service needs. The error says why it may not start, with the numbers.
+// place finds where the service may start. On this machine the weights that mux keeps for it count as its own. They
+// are given up when it cannot have the dies they lie on, so they delay a start and never prevent it.
 func (e *Service) place(on string) (*grant, error) {
+	kept := e.weightsOn()
+	if len(kept) == 0 || (on != "" && on != thisMachine) {
+		return e.placeWith(on, e.cfg.asks())
+	}
+	g, err := e.placeWith(thisMachine, e.cfg.asks().less(kept))
+	why := ""
+	switch {
+	case err != nil && e.refusedAgain():
+		why = err.Error()
+	case err != nil:
+		return nil, err // the room can be there at the next try, and loading again takes minutes
+	case !holds(g.dies, kept):
+		e.s.giveBack(g.lease)
+		why = fmt.Sprintf("its place is on %s", strings.Join(g.dies, ", "))
+	default:
+		e.mu.Lock()
+		e.refusals = 0
+		e.mu.Unlock()
+		return g, nil
+	}
+	e.s.logf("service %s: starts without the weights kept for it: %s", e.name, why)
+	e.dropWeights()
+	return e.placeWith(on, e.cfg.asks())
+}
+
+// refusedAgain reports whether the service was refused a place before this time as well.
+func (e *Service) refusedAgain() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.refusals++
+	if e.refusals < 2 {
+		return false
+	}
+	e.refusals = 0
+	return true
+}
+
+// weightsOn is how many bytes of weights mux keeps for the service on each die.
+func (e *Service) weightsOn() map[string]int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	on := map[string]int64{}
+	for _, g := range e.weights {
+		on[g.on] += g.bytes
+	}
+	return on
+}
+
+// holds reports whether a lease has every die that the weights lie on. Without a lease nobody has moved the service.
+func holds(dies []string, kept map[string]int64) bool {
+	if len(dies) == 0 {
+		return true
+	}
+	for die := range kept {
+		if !slices.Contains(dies, die) {
+			return false
+		}
+	}
+	return true
+}
+
+// less is what is needed besides the weights that are kept. A die with kept weights is not empty, so `alone` goes by
+// the leases on it and no longer by its free memory.
+func (n *Needs) less(kept map[string]int64) *Needs {
+	if n == nil || n.GPU == nil {
+		return n
+	}
+	out, gpu := *n, *n.GPU
+	none := 0.0
+	gpu.FreeShare = &none
+	if len(kept) >= gpu.Dies {
+		least := int64(math.MaxInt64)
+		for _, bytes := range kept {
+			least = min(least, bytes)
+		}
+		gpu.MemoryMiB = max(0, gpu.MemoryMiB-int(least>>20))
+	}
+	out.GPU = &gpu
+	return &out
+}
+
+// placeWith finds where the service may start with these needs. When nobody gives places, that is here, unless this
+// machine lacks what it needs. The error says why it may not start, with the numbers.
+func (e *Service) placeWith(on string, needs *Needs) (*grant, error) {
 	here := on == "" || on == thisMachine
-	needs := e.cfg.asks()
 	if needs == nil {
 		if !here {
 			return nil, notStarted{"no_needs", fmt.Sprintf("the service.yaml of %s does not say what it needs, so it starts only where it is asked for", e.name)}
 		}
-		return &grant{}, e.lacking()
+		return &grant{}, e.lacking(nil)
 	}
 	if on == "" && !e.isOffered() {
 		on = thisMachine // the daemon does not know yet that this machine has the service
@@ -151,7 +237,7 @@ func (e *Service) place(on string) (*grant, error) {
 	var no refusal
 	switch {
 	case errors.As(err, &silent) && here:
-		return &grant{none: err.Error()}, e.lacking()
+		return &grant{none: err.Error()}, e.lacking(needs)
 	case errors.As(err, &no):
 		return nil, notStarted{no.code, no.text}
 	case err != nil:
@@ -162,8 +248,8 @@ func (e *Service) place(on string) (*grant, error) {
 
 // lacking looks at this machine for a service that nobody gave a place: whether its cards are in it, its files are
 // there, and the memory it asks for is free. What others were promised only dsh knows.
-func (e *Service) lacking() error {
-	needs, why := e.cfg.asks(), []string(nil)
+func (e *Service) lacking(needs *Needs) error {
+	why := []string(nil)
 	if needs == nil {
 		needs = &Needs{}
 	}

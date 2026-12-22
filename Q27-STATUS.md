@@ -18,6 +18,10 @@ Serving: a mux service (codex/PROTOCOL.md) on sentry, `qwen3.8-27b`: mux (`mux.s
 `http://sentry.local:18100/v1`; development console `/data/models/q27/console.sock`; log
 `~/.local/state/mux/qwen3.8-27b.log`. Codex model `qwen3.8-27b`, provider `ai-mux-sentry`.
 
+Weights: one segment a layer and die, kept by mux when the engine ends (codex/PROTOCOL.md, "Weights that outlive the
+engine"). After a crash, or after `mux restart qwen3.8-27b` with a new version of the file, the engine maps them instead of
+reading 19 GB. `mux down` gives the memory back. Checked on a processor (test/q27-weights.jl); not yet run on the V340 dies.
+
 Open (the goal): idle under 1% (the exchange waits, 20-50 us each, 128 a forward); DFlash2 drafting (the draft
 and the vision mmproj are on sentry in `/data/models/qwen3.8-27b-q5/`); vision; a 262,144-position demonstration
 under the one-minute test limit; sampling (greedy only); output per run capped at 8,192 tokens (the per-phase

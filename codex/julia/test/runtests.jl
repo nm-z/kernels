@@ -50,6 +50,12 @@ pre = filter(m -> m["op"] == "prefill", held)
 @test all(m -> m["total"] == 500, pre) && pre[end]["done"] == 500 && held[end]["prompt"] == 600
 @test Mux.jparse(Mux.jobj(:a => "x\"\n\\", :b => [1, 2], :c => 1.5, :d => nothing, :e => true)) ==
       Dict("a" => "x\"\n\\", "b" => [1, 2], "c" => 1.5, "d" => nothing, "e" => true)
+# a mux that keeps no weights: the engine loads without it (another process: weights() blocks its thread for the answer)
+w = open(`$(Base.julia_cmd()) --startup-file=no -e "include(\"$(joinpath(@__DIR__, "..", "Mux.jl"))\"); print(Mux.weights())"`)
+c2 = accept(srv)
+@test Mux.jparse(readline(c2)) == Dict("op" => "weights", "service" => "fake")
+println(c2, """{"op":"error","message":"register refused: the first line must be a register"}"""); close(c2)
+@test read(w, String) == "nothing"
 # the cards' power states: a folder stands in for sysfs, and this test for the driver that moves the clocks
 Mux.PCI[] = mktempdir(); card(id) = (mkpath(joinpath(Mux.PCI[], id)); id)
 table(id, s) = (p = joinpath(Mux.PCI[], card(id), "pp_dpm_sclk"); write(p * ".new", s); mv(p * ".new", p; force = true))   # (whole at every read, as sysfs is)

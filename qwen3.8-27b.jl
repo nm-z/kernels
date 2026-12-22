@@ -4,7 +4,7 @@
 # Model: mradermacher/Qwen3.8-27B-GGUF Q5_K_M (static K-quants: Q5_K, Q6_K, F32; its MTP layer is blk.64).
 # Reports only: prefill tok/s, decode tok/s, idle time %.
 #   julia -t 24 qwen3.8-27b.jl --model FILE [--console SOCK]   (a mux service: mux starts it, codex/PROTOCOL.md)
-using AMDGPU, Mmap, Printf, Sockets
+using AMDGPU, Libdl, Mmap, Printf, SHA, Sockets
 
 # ---------------------------------------------------------------------------------------------
 # GGUF (v3): metadata, tensor table, the file mapped read-only
@@ -190,7 +190,7 @@ end
     end
     return
 end
-# a weight matrix on the device, repacked: rows r0 .. r0 + n of a GGUF tensor
+
 # host -> device copies that finish before they return, the source kept alive until then (an asynchronous copy
 # that outlives its source reads freed host pages: a GPU fault)
 function dev(a::Array)
@@ -202,15 +202,14 @@ function up!(d::ROCArray, a::Array, n = length(a))
     GC.@preserve a begin; copyto!(d, 1, a, 1, n); AMDGPU.synchronize(); end
     d
 end
+# a weight matrix, repacked: its shape and where the blocks (and the Q6_K d values) lie on the die
 struct DMat
     typ::Int; K::Int; rows::Int
-    W::ROCVector{UInt8}
-    D::ROCVector{UInt16}                                   # Q6_K d values (empty for Q5_K)
+    W::UInt64; D::UInt64
 end
-function repack(typ, K, rows, src::AbstractVector{UInt8})
+function repack!(W::Vector{UInt8}, D::Vector{UInt16}, typ, K, rows, src::Vector{UInt8})
     nb = K ÷ 256; bb = GBLK[typ][2]; nch = NCH[typ]; rb = nb * bb
     rows % 64 == 0 || error("repack: $rows rows, not a multiple of 64")
-    W = Vector{UInt8}(undef, rows * nb * nch * 16); D = Vector{UInt16}(undef, typ == GQ6_K ? rows * nb : 0)
     Threads.@threads for G in 0:rows÷64-1
         for l in 0:63, b in 0:nb-1
             s = (64G + l) * rb + b * bb
@@ -220,26 +219,6 @@ function repack(typ, K, rows, src::AbstractVector{UInt8})
             typ == GQ6_K && (D[(G*nb+b)*64+l+1] = UInt16(src[s+209]) | UInt16(src[s+210]) << 8)
         end
     end
-    W, D
-end
-function DMat(g::GGUF, name::String, r0 = 0, n = -1)
-    t = g.t[name]; n < 0 && (n = nrows(t))
-    DMat(g, name, [(r0, n)], [(0, t.dims[1] ÷ 256)])
-end
-# rows: (first, count) ranges, taken in order; blocks: (first, count) ranges of 256-column blocks (a K slice). The
-# rows are padded with zero rows to a multiple of 64.
-function DMat(g::GGUF, name::String, rows::Vector, blocks::Vector)
-    t = g.t[name]; bb = GBLK[t.typ][2]; rb = rowbytes(t)
-    nr = sum(last, rows); nbk = sum(last, blocks); np = cld(nr, 64) * 64
-    src = zeros(UInt8, np * nbk * bb); i = 0
-    for (r0, n) in rows, r in r0:r0+n-1
-        row = rowview(g, t, r, 1)
-        for (b0, nb) in blocks
-            copyto!(src, i + 1, row, b0 * bb + 1, nb * bb); i += nb * bb
-        end
-    end
-    W, D = repack(t.typ, 256nbk, np, src)
-    DMat(t.typ, 256nbk, np, dev(W), dev(D))
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -1557,46 +1536,192 @@ function k_req!(A::KA)
 end
 
 # ---- weights and buffers of a die ----
-struct DLayer
+# ---- a die's weights, in segments that outlive the engine ----
+# A segment is one allocation: a layer of a die, or what a die has besides its layers. mux keeps a descriptor of each
+# (codex/PROTOCOL.md), so the memory stays when the engine ends, and the next one maps it. Its key says what the
+# contents depend on: the file, the die, which rows, blocks and elements lie where, and the byte layout; whatever
+# changes one of them asks for another key.
+# Seg lays a segment out. The same calls run dry (base 0, no buffer: the size, and `what`, the text of the key), with
+# a host buffer (the contents), and with the segment's address (the matrices the kernel reads), so these agree.
+mutable struct Seg
+    base::UInt64; off::Int; buf::Vector{UInt8}; what::IOBuffer
+end
+Seg(base = 0, n = 0) = Seg(base, 0, zeros(UInt8, n), IOBuffer())
+function place!(S::Seg, n)                                 # n bytes: their address, and where they go in the buffer
+    o = cld(S.off, 256) * 256; S.off = o + n
+    S.base + o, o
+end
+part(T, S::Seg, o, n) = unsafe_wrap(Array, Ptr{T}(pointer(S.buf) + o), n)   # (S.buf preserved by the caller)
+# rows: (first, count) ranges of a tensor, taken in order; blocks: (first, count) ranges of 256-column blocks (a K
+# slice). The rows are padded with zero rows to a multiple of 64.
+function DMat(S::Seg, g::GGUF, name::String, rows::Vector, blocks::Vector)
+    t = g.t[name]; haskey(NCH, t.typ) || error("$name: ggml type $(t.typ) has no device layout")
+    bb = GBLK[t.typ][2]; nr = sum(last, rows); nbk = sum(last, blocks); np = cld(nr, 64) * 64
+    println(S.what, name, ' ', t.typ, ' ', t.dims, ' ', t.off, ' ', rows, ' ', blocks)
+    nw = np * nbk * NCH[t.typ] * 16; nd = t.typ == GQ6_K ? np * nbk : 0
+    W, ow = place!(S, nw); D, od = place!(S, 2nd)
+    if !isempty(S.buf)
+        src = zeros(UInt8, np * nbk * bb); i = 0
+        for (r0, n) in rows, r in r0:r0+n-1
+            row = rowview(g, t, r, 1)
+            for (b0, nb) in blocks
+                copyto!(src, i + 1, row, b0 * bb + 1, nb * bb); i += nb * bb
+            end
+        end
+        GC.@preserve S repack!(part(UInt8, S, ow, nw), part(UInt16, S, od, nd), t.typ, 256nbk, np, src)
+    end
+    DMat(t.typ, 256nbk, np, W, D)
+end
+# f32 vectors one after the other, (tensor, elements) each: their address
+function f32s!(S::Seg, g::GGUF, parts...)
+    at, o = place!(S, 4sum(length(i) for (_, i) in parts))
+    for (name, i) in parts
+        t = g.t[name]; t.typ == GF32 || error("$name: ggml type $(t.typ), not f32")
+        println(S.what, name, ' ', t.dims, ' ', t.off, ' ', i)
+        if !isempty(S.buf)
+            v = reinterpret(Float32, view(g.map, t.off+1:t.off+4prod(t.dims)))
+            GC.@preserve S copyto!(part(Float32, S, o, length(i)), v[i])
+        end
+        o += 4length(i)
+    end
+    at
+end
+whole(g::GGUF, name) = (name, 1:prod(g.t[name].dims))
+struct DLayer                                              # (vectors: their addresses, 0 where a layer has none)
     rec::Bool
-    an::ROCVector{Float32}; pn::ROCVector{Float32}
+    an::UInt64; pn::UInt64
     gate::DMat; up::DMat; down::DMat
     m1::DMat; m2::DMat; m3::DMat; m4::Union{DMat,Nothing}  # qkv z alpha beta | q k v -
     out::DMat
-    w1::ROCVector{Float32}; w2::ROCVector{Float32}         # conv, dt bias | q norm, k norm
-    w3::ROCVector{Float32}; w4::ROCVector{Float32}         # ssm_a, ssm_norm | -
+    w1::UInt64; w2::UInt64                                 # conv, dt bias | q norm, k norm
+    w3::UInt64; w4::UInt64                                 # ssm_a, ssm_norm | -
 end
-f32(g, name) = (t = g.t[name]; copy(reinterpret(Float32, view(g.map, t.off+1:t.off+4prod(t.dims)))))
-const NOV = Float32[]
 # die d's FFN units (first, count) of the 68: the last R of its left neighbour's, then its own 17
 ffnunits(d, R) = (s = NFU * d - R; s >= 0 ? [(s, NFU + R)] : [(4NFU + s, -s), (0, NFU + R + s)])
-function load_layer(g::GGUF, l, d; att = !isrec(l), R = 0)
+function load_layer(S::Seg, g::GGUF, l, d; att = !isrec(l), R = 0)
     p = "blk.$l."; all20 = [(0, 20)]; us = ffnunits(d, R)
-    gate = DMat(g, p * "ffn_gate.weight", [(256a, 256n) for (a, n) in us], all20); up = DMat(g, p * "ffn_up.weight", [(256a, 256n) for (a, n) in us], all20)
-    down = DMat(g, p * "ffn_down.weight", [(0, NE)], us)
-    an = dev(f32(g, p * "attn_norm.weight")); pn = dev(f32(g, p * "post_attention_norm.weight"))
+    gate = DMat(S, g, p * "ffn_gate.weight", [(256a, 256n) for (a, n) in us], all20); up = DMat(S, g, p * "ffn_up.weight", [(256a, 256n) for (a, n) in us], all20)
+    down = DMat(S, g, p * "ffn_down.weight", [(0, NE)], us)
+    an = f32s!(S, g, whole(g, p * "attn_norm.weight")); pn = f32s!(S, g, whole(g, p * "post_attention_norm.weight"))
     if !att
         vh = [16j + 4d for j in 0:2]                       # the first value head of each 4-head run
-        heads = [16j + 4d + i for j in 0:2 for i in 0:3]
-        qkv = DMat(g, p * "attn_qkv.weight", [(512d, 512); (2048 + 512d, 512); [(4096 + 128h, 512) for h in vh]], all20)
-        z = DMat(g, p * "attn_gate.weight", [(128h, 512) for h in vh], all20)
-        al = DMat(g, p * "ssm_alpha.weight", [(h, 4) for h in vh], all20); be = DMat(g, p * "ssm_beta.weight", [(h, 4) for h in vh], all20)
-        out = DMat(g, p * "ssm_out.weight", [(0, NE)], [(8j + 2d, 2) for j in 0:2])
-        chans = [512d:512d+511; 2048+512d:2048+512d+511; [4096+128h:4096+128h+511 for h in vh]...]
-        cw = f32(g, p * "ssm_conv1d.weight"); cwd = [cw[4c+k] for c in chans for k in 1:4]
-        dtb = f32(g, p * "ssm_dt.bias")[heads .+ 1]; ssa = f32(g, p * "ssm_a")[heads .+ 1]
-        return DLayer(true, an, pn, gate, up, down, qkv, z, al, be, out, dev(cwd), dev(dtb), dev(ssa), dev(f32(g, p * "ssm_norm.weight")))
+        heads = [16j + 4d + i + 1 for j in 0:2 for i in 0:3]
+        chans = [(512d, 512); (2048 + 512d, 512); [(4096 + 128h, 512) for h in vh]]
+        qkv = DMat(S, g, p * "attn_qkv.weight", chans, all20)
+        z = DMat(S, g, p * "attn_gate.weight", [(128h, 512) for h in vh], all20)
+        al = DMat(S, g, p * "ssm_alpha.weight", [(h, 4) for h in vh], all20); be = DMat(S, g, p * "ssm_beta.weight", [(h, 4) for h in vh], all20)
+        out = DMat(S, g, p * "ssm_out.weight", [(0, NE)], [(8j + 2d, 2) for j in 0:2])
+        conv = f32s!(S, g, [(p * "ssm_conv1d.weight", 4c+1:4(c + n)) for (c, n) in chans]...)     # 4 weights a channel
+        dtb = f32s!(S, g, (p * "ssm_dt.bias", heads)); ssa = f32s!(S, g, (p * "ssm_a", heads))
+        return DLayer(true, an, pn, gate, up, down, qkv, z, al, be, out, conv, dtb, ssa, f32s!(S, g, whole(g, p * "ssm_norm.weight")))
     end
-    q = DMat(g, p * "attn_q.weight", [(3072d, 3072)], all20)
-    k = DMat(g, p * "attn_k.weight", [(256d, 256)], all20); v = DMat(g, p * "attn_v.weight", [(256d, 256)], all20)
-    out = DMat(g, p * "attn_output.weight", [(0, NE)], [(6d, 6)])
-    DLayer(false, an, pn, gate, up, down, q, k, v, nothing, out, dev(f32(g, p * "attn_q_norm.weight")), dev(f32(g, p * "attn_k_norm.weight")), dev(NOV), dev(NOV))
+    q = DMat(S, g, p * "attn_q.weight", [(3072d, 3072)], all20)
+    k = DMat(S, g, p * "attn_k.weight", [(256d, 256)], all20); v = DMat(S, g, p * "attn_v.weight", [(256d, 256)], all20)
+    out = DMat(S, g, p * "attn_output.weight", [(0, NE)], [(6d, 6)])
+    qn = f32s!(S, g, whole(g, p * "attn_q_norm.weight")); kn = f32s!(S, g, whole(g, p * "attn_k_norm.weight"))
+    DLayer(false, an, pn, gate, up, down, q, k, v, nothing, out, qn, kn, 0, 0)
 end
+# what a die has besides its layers: its vocabulary rows, and the MTP layer (which has no redundant FFN units)
+struct DRest
+    emb::DMat; head::DMat; onrm::UInt64
+    mtp::DLayer; eh::DMat; mv::UInt64                      # the MTP layer, its eh_proj; enorm, hnorm, shared_head_norm
+end
+function load_rest(S::Seg, g::GGUF, d)
+    m = load_layer(S, g, 64, d; att = true); p = "blk.64.nextn."
+    eh = DMat(S, g, p * "eh_proj.weight", [(0, NE)], [(10d, 10)])          # K: elements 2560 d .. of emb ++ h
+    mv = f32s!(S, g, (whole(g, p * n * ".weight") for n in ("enorm", "hnorm", "shared_head_norm"))...)
+    emb = DMat(S, g, "token_embd.weight", [(VPD * d, VPD)], [(0, 20)]); head = DMat(S, g, "output.weight", [(VPD * d, VPD)], [(0, 20)])
+    DRest(emb, head, f32s!(S, g, whole(g, "output_norm.weight")), m, eh, mv)
+end
+
+# where segments lie: a card's memory (a dma-buf behind the descriptor), or this machine's (HostDie, a memfd: the
+# loader without a card, test/q27-weights.jl)
+struct HostDie; n::Int; end
+diename(dv::HIPDevice) = (p = AMDGPU.HIP.properties(dv); @sprintf("%04x:%02x:%02x.0", p.pciDomainID, p.pciBusID, p.pciDeviceID))
+diename(dv::HostDie) = "host $(dv.n)"
+usedie(dv::HIPDevice) = AMDGPU.device!(dv)
+usedie(::HostDie) = nothing
+function freemem(dv::HIPDevice)
+    usedie(dv); f = Ref{Csize_t}(0); t = Ref{Csize_t}(0); AMDGPU.HIP.hipMemGetInfo(f, t); Int(f[])
+end
+freemem(::HostDie) = 8 << 30                               # (a V340 die's)
+# n new bytes: their address, and a descriptor of them if they are to be shared (else -1). Not hipIpcGetMemHandle: with
+# ROCm 7.2.4 the memory of an exported buffer does not come back when it is freed (ROCr keeps a libdrm reference to it).
+function newmem(dv::HIPDevice, n, share)
+    p = Ref{Ptr{Cvoid}}(C_NULL); AMDGPU.HIP.hipMalloc(p, n); share || return UInt64(p[]), -1
+    fd = Ref{Cint}(-1); off = Ref{UInt64}(0)
+    f = Libdl.dlsym(Libdl.dlopen(AMDGPU.libhsaruntime), :hsa_amd_portable_export_dmabuf)
+    r = ccall(f, Cint, (Ptr{Cvoid}, Csize_t, Ptr{Cint}, Ptr{UInt64}), p[], n, fd, off)
+    r == 0 && off[] == 0 || error("export of $n bytes on $(diename(dv)): status $r, offset $(off[])")
+    UInt64(p[]), Int(fd[])
+end
+function newmem(::HostDie, n, share)
+    fd = ccall(:memfd_create, Cint, (Cstring, Cuint), "weights", 1); fd < 0 && error("memfd_create: ", Libc.strerror())
+    ccall(:ftruncate, Cint, (Cint, Int64), fd, n) == 0 || error("ftruncate: ", Libc.strerror())
+    p = mapmem(HostDie(0), fd, n); share && return p, Int(fd)
+    Mux.closefd(fd); p, -1
+end
+function mapmem(::HIPDevice, fd, n)                        # hipExternalMemoryHandleDesc: type 1 (a descriptor), fd, size
+    H = AMDGPU.HIP; x = zeros(UInt64, 13); x[1] = 1; x[2] = fd % UInt32; x[4] = n; y = zeros(UInt64, 11); y[2] = n
+    e = Ref{H.hipExternalMemory_t}(); p = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve x y begin
+        H.hipImportExternalMemory(e, Ptr{H.hipExternalMemoryHandleDesc}(pointer(x)))
+        H.hipExternalMemoryGetMappedBuffer(p, e[], Ptr{H.hipExternalMemoryBufferDesc}(pointer(y)))
+    end
+    UInt64(p[])
+end
+function mapmem(::HostDie, fd, n)
+    p = ccall(:mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, Cint, Int64), C_NULL, n, 3, 1, fd, 0)
+    p == Ptr{Cvoid}(typemax(UInt)) && error("mmap: ", Libc.strerror()); UInt64(p)
+end
+words(::HIPDevice, p, n) = unsafe_wrap(ROCArray, Ptr{UInt64}(p), (n ÷ 8,))
+words(::HostDie, p, n) = unsafe_wrap(Array, Ptr{UInt64}(p), (n ÷ 8,))
+fill_words!(d::ROCArray, a::Array) = up!(d, a)
+fill_words!(d::Array, a::Array) = copyto!(d, a)
+checksum(v) = string(mapreduce(x -> (x ⊻ (x >> 31)) * 0x9e3779b97f4a7c15, +, v; init = UInt64(0)), base = 16)
+
+# a segment to load: lay(S) lays it out
+struct Plan
+    lay; n::Int; key::String
+end
+function Plan(lay, dv, id)
+    S = Seg(); lay(S)
+    Plan(lay, cld(S.off, 1 << 16) << 16, bytes2hex(sha256(string(id, '\n', diename(dv), '\n', String(take!(S.what))))))
+end
+# the file, and the byte layout by what the loader makes of a small made-up one: a changed repacking is another key,
+# with no version number to forget
+function contentid(path)
+    s = stat(path); m = [UInt8((i * 2654435761) >> 13 & 0xff) for i in 1:4 * 210 * 192]
+    g = GGUF(Dict{String,Any}(), Dict("a" => GT(GQ5_K, [1024, 192], 0), "b" => GT(GQ6_K, [1024, 192], 0), "c" => GT(GF32, [512], 0)), m)
+    lay(S) = ([DMat(S, g, n, [(100, 40), (3, 30)], [(2, 2), (0, 1)]) for n in ("a", "b")]; f32s!(S, g, ("c", 5:100), ("c", [7, 3])))
+    S = Seg(); lay(S); S = Seg(0, S.off); lay(S)
+    string(s.inode, ' ', s.size, ' ', s.mtime, ' ', s.ctime, ' ', bytes2hex(sha256(S.buf)))
+end
+# segment P on die dv: the one mux keeps (H), if its contents are still what they were, else from the file. What lay
+# returns with its addresses, and whether it was kept.
+function put_segment(P::Plan, dv, H)
+    usedie(dv); h = H === nothing ? nothing : get(H.held, P.key, nothing)
+    if h === nothing
+        p, fd = newmem(dv, P.n, H !== nothing)
+    else
+        fd = Mux.segment(H, P.key); p = mapmem(dv, fd, P.n)
+        checksum(words(dv, p, P.n)) == h.sum && (Mux.closefd(fd); return P.lay(Seg(p)), true)
+        @warn "$(diename(dv)): the contents of a kept segment changed (was the card reset?): read from the file again"
+    end
+    S = Seg(0, P.n); P.lay(S)
+    sum = GC.@preserve S begin
+        a = part(UInt64, S, 0, P.n ÷ 8); fill_words!(words(dv, p, P.n), a); checksum(a)
+    end
+    checksum(words(dv, p, P.n)) == sum || error("$(diename(dv)): a segment of $(P.n) bytes did not arrive as it was sent")
+    H === nothing || Mux.put!(H, P.key, fd; on = diename(dv), sum)
+    fd < 0 || Mux.closefd(fd)
+    P.lay(Seg(p)), false
+end
+
 struct Die
-    dev::HIPDevice; d::Int
-    L::Vector{DLayer}; emb::DMat; head::DMat; onrm::ROCVector{Float32}
-    mtp::DLayer; eh::DMat; mv::ROCVector{Float32}           # the MTP layer, its eh_proj; enorm, hnorm, shared_head_norm
-    R::Int                                                 # the trunk layers' redundant FFN units (the MTP layer has none)
+    dev::Union{HIPDevice,HostDie}; d::Int
+    L::Vector{DLayer}; rest::DRest
+    R::Int                                                 # the trunk layers' redundant FFN units
 end
 # a request's state on a die: DeltaNet states and conv rings, the attention cache (TurboQuant rows) up to maxctx
 struct DState
@@ -1607,44 +1732,49 @@ end
 zS() = AMDGPU.zeros(Float32, 48 * VHD * DK * DK); zR() = AMDGPU.zeros(Float32, 48 * QKVD * 3)
 DState(maxctx) = DState(zS(), zR(), AMDGPU.zeros(UInt8, 17 * maxctx * KVROW), AMDGPU.zeros(UInt8, 17 * maxctx * KVROW), maxctx,
     zS(), zR(), (zS(), zS()), (zR(), zR()))
-function load_die(g::GGUF, hd, d, L, R)
-    AMDGPU.device!(hd)
-    m = load_layer(g, 64, d; att = true); p = "blk.64.nextn."
-    eh = DMat(g, p * "eh_proj.weight", [(0, NE)], [(10d, 10)])             # K: elements 2560 d .. of emb ++ h
-    mv = dev([f32(g, p * "enorm.weight"); f32(g, p * "hnorm.weight"); f32(g, p * "shared_head_norm.weight")])
-    Die(hd, d, L, DMat(g, "token_embd.weight", VPD * d, VPD), DMat(g, "output.weight", VPD * d, VPD), dev(f32(g, "output_norm.weight")), m, eh, mv, R)
-end
-# the redundant FFN units a die can hold (0 .. 3; 3: 5120 channels, what xt holds): the smallest die's free memory
-# before loading, less a die's share of the weights (and every f32 vector whole), the NR request slots, the kernel's
-# buffers, a request's phase-time buffer, and 512 MB, in units of a die's 64 trunk layers' FFN unit
-function balr(g::GGUF, devs)
-    fr = minimum(devs[1:ND]) do dv
-        AMDGPU.device!(dv); f = Ref{Csize_t}(0); t = Ref{Csize_t}(0); AMDGPU.HIP.hipMemGetInfo(f, t); Int(f[])
-    end
+# the redundant FFN units a die can hold (0 .. 3; 3: 5120 channels, what xt holds): the smallest die's memory for this
+# engine (what is free, and what mux keeps for it), less a die's share of the weights (and every f32 vector whole),
+# the NR request slots, the kernel's buffers, a request's phase-time buffer, and spare bytes, in units of a die's 64
+# trunk layers' FFN unit
+function balr(g::GGUF, devs, held, spare)
+    fr = minimum(freemem(dv) + sum((h.bytes for h in values(held) if h.on == diename(dv)); init = 0) for dv in devs)
     tb(t) = nrows(t) * rowbytes(t)
     wts = sum(tb, values(g.t)) ÷ ND + sum(tb(t) for t in values(g.t) if t.typ == GF32)
     unit = sum(tb(g.t["blk.$l.ffn_$m.weight"]) for l in 0:NL-1 for m in ("gate", "up", "down")) ÷ (4NFU)
     slot = 2 * 17 * MAXCTX * KVROW + 4 * 4 * (48 * VHD * DK * DK + 48 * QKVD * 3)   # (the state, its backup, two checkpoints)
     np = 1024; buf = 4 * (2NE * np + 2 * 1536 * np + QKVD * np + 6 * (HD + 2) * max(np, NWG) + 2 * 256 * (NFU + 3) * np) +
         16 * 1100 * (cld(MAXCTX, np) + 8192 + 2)
-    clamp((fr - wts - NR * slot - buf - (512 << 20)) ÷ unit, 0, 3)
+    clamp((fr - wts - NR * slot - buf - spare) ÷ unit, 0, 3)
 end
-# the layers are read in file order, each one for all four dies at once (one pass over the file: the GGUF is on a
-# spinning disk and sentry's RAM can't cache all of it)
-function load_engine(path)
-    g = gguf(path); devs = AMDGPU.devices()
-    length(devs) >= ND || error("need $ND dies, have $(length(devs))")
-    t0 = time(); Ls = [Vector{DLayer}(undef, NL) for _ in 1:ND]; R = balr(g, devs)
-    onall(f) = @sync for d in 0:ND-1
-        Threads.@spawn (AMDGPU.device!(devs[d+1]); f(d))
+# the segments of every die: its layers', then the rest's
+plans(g, id, devs, layers, R) = [[[Plan(S -> load_layer(S, g, l, d - 1; R), dv, id) for l in layers]; Plan(S -> load_rest(S, g, d - 1), dv, id)] for (d, dv) in enumerate(devs)]
+# The layers are read in file order, each one for all dies at once (one pass over the file: the GGUF is on a
+# spinning disk and sentry's RAM can't cache all of it). What mux kept of them is mapped, not read.
+function load_engine(path, devs = cards(); layers = 0:NL-1)
+    g = gguf(path); t0 = time(); id = contentid(path); H = Mux.weights()
+    held = H === nothing ? Dict{String,Mux.Segment}() : H.held
+    # the units a die: those of the kept segments while they fit with half the spare memory (free memory is never twice
+    # the same to the byte, and another number of units is another layout, read anew), else what fits
+    R = balr(g, devs, held, 512 << 20); P = plans(g, id, devs, layers, R)
+    for r in balr(g, devs, held, 256 << 20):-1:0
+        Q = plans(g, id, devs, layers, r)
+        any(haskey(held, p.key) for q in Q for p in q[1:end-1]) && (R = r; P = Q; break)
     end
-    for l in 0:NL-1
-        onall(d -> (Ls[d+1][l+1] = load_layer(g, l, d; R)))
+    H === nothing || Mux.keep!(H, [p.key for q in P for p in q])       # the others go before new ones need their memory
+    parts = Matrix{Any}(undef, length(layers) + 1, length(devs))
+    for i in axes(parts, 1)
+        @sync for d in eachindex(devs)
+            Threads.@spawn (parts[i, d] = put_segment(P[d][i], devs[d], H))
+        end
     end
-    dies = Vector{Die}(undef, ND)
-    onall(d -> (dies[d+1] = load_die(g, devs[d+1], d, Ls[d+1], R)))
-    @printf("weights resident on %d dies, %d redundant FFN units a die (%.0f s)\n", ND, R, time() - t0)
+    H === nothing || close(H)
+    dies = [Die(devs[d], d - 1, first.(parts[1:end-1, d]), first(parts[end, d]), R) for d in eachindex(devs)]
+    @printf("weights resident on %d dies, %d redundant FFN units a die (%d of %d segments kept by mux, %.1f s)\n",
+        length(devs), R, count(last, parts), length(parts), time() - t0); flush(stdout)
     dies, g
+end
+function cards()
+    devs = AMDGPU.devices(); length(devs) >= ND || error("need $ND dies, have $(length(devs))"); devs[1:ND]
 end
 newstate(dies, maxctx) = [(AMDGPU.device!(D.dev); DState(maxctx)) for D in dies]
 freestate!(st) = foreach(s -> foreach(AMDGPU.unsafe_free!, (s.S, s.ring, s.kc, s.vc, s.S2, s.ring2, s.CS..., s.CR...)), st)
@@ -1655,20 +1785,20 @@ addr(a) = reinterpret(Int64, UInt64(pointer(a)))
 function ktable(D::Die)
     tab = zeros(Int64, TABF + 66 * NMAT + NROT ÷ 2)
     tab[TABF+66NMAT+1:end] = reinterpret(Int64, [THETA^(-2i / NROT) for i in 0:NROT÷2-1])   # the rope inverse frequencies
-    m!(l, j, m) = (e = (l * NMAT + j) * 5; tab[e+1:e+5] = [addr(m.W), m.rows, m.K ÷ 256, m.typ, m.typ == GQ6_K ? addr(m.D) : 0])
-    v!(l, j, a) = (tab[TABF+l*NMAT+j+1] = addr(a))
-    for l in 0:NL-1
-        W = D.L[l+1]
+    m!(l, j, m) = (e = (l * NMAT + j) * 5; tab[e+1:e+5] = [m.W, m.rows, m.K ÷ 256, m.typ, m.typ == GQ6_K ? m.D : 0])
+    v!(l, j, a) = (tab[TABF+l*NMAT+j+1] = a)
+    for (l, W) in enumerate(D.L)
+        l -= 1
         m!(l, 0, W.m1); m!(l, 1, W.m2); m!(l, 2, W.m3); W.rec && m!(l, 3, W.m4)
         m!(l, 4, W.out); m!(l, 5, W.gate); m!(l, 6, W.up); m!(l, 7, W.down)
         v!(l, 0, W.an); v!(l, 1, W.pn); v!(l, 2, W.w1); v!(l, 3, W.w2)
         W.rec && (v!(l, 4, W.w3); v!(l, 5, W.w4))
     end
-    m!(64, 0, D.emb); m!(64, 1, D.head); v!(64, 0, D.onrm)
-    M = D.mtp; m!(MTPL, 0, M.m1); m!(MTPL, 1, M.m2); m!(MTPL, 2, M.m3); m!(MTPL, 3, D.eh)
+    N = D.rest; m!(64, 0, N.emb); m!(64, 1, N.head); v!(64, 0, N.onrm)
+    M = N.mtp; m!(MTPL, 0, M.m1); m!(MTPL, 1, M.m2); m!(MTPL, 2, M.m3); m!(MTPL, 3, N.eh)
     m!(MTPL, 4, M.out); m!(MTPL, 5, M.gate); m!(MTPL, 6, M.up); m!(MTPL, 7, M.down)
     v!(MTPL, 0, M.an); v!(MTPL, 1, M.pn); v!(MTPL, 2, M.w1); v!(MTPL, 3, M.w2)
-    for (j, o) in ((4, 0), (5, NE), (6, 2NE)); tab[TABF+MTPL*NMAT+j+1] = addr(D.mv) + 4o; end
+    for (j, o) in ((4, 0), (5, NE), (6, 2NE)); v!(MTPL, j, N.mv + 4o); end
     dev(tab)
 end
 const NWG = 256                                             # most workgroups a die
@@ -1887,7 +2017,7 @@ end
 liveidle_state() = (k = zeros(Int, ND), cb = zeros(UInt64, ND), ce = zeros(UInt64, ND), busy = zeros(ND), t0 = zeros(UInt64, ND), buf = zeros(UInt64, 1 << 17))
 # a die's PCI address: Mux.powered forces its clocks high for a request's dispatch and back to auto between requests
 # (300 MHz, about 26 W a die); the level's file is writable by the wheel group on sentry, a udev rule
-pci(D::Die) = "0000:" * string(AMDGPU.HIP.properties(D.dev).pciBusID, base = 16, pad = 2) * ":00.0"
+pci(D::Die) = diename(D.dev)
 if !isdefined(Main, :DPMLOCK)
     const DPMLOCK = Ref(true)                              # dpm on | off
 end

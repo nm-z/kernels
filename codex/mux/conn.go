@@ -431,8 +431,8 @@ func (s *Server) handleConn(nc net.Conn, known func()) {
 		known() // the mux of another machine is no service of this one
 		s.answerMux(nc, br, reg.From)
 		return
-	} else if err != nil || reg.Op != "register" {
-		refuse(nc, "the first line must be a register")
+	} else if err != nil || (reg.Op != "register" && reg.Op != "weights") {
+		refuse(nc, "the first line must be a register or weights")
 		return
 	}
 	svc := s.svcs[reg.Service]
@@ -456,8 +456,21 @@ func (s *Server) handleConn(nc net.Conn, known func()) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if p == nil || !p.contains(from) {
-		s.logf("register for %s refused: pid %d is not in the process mux started", reg.Service, from.pid)
+		s.logf("%s for %s refused: pid %d is not in the process mux started", reg.Op, reg.Service, from.pid)
 		refuse(nc, "peer pid %d is not a process mux started for service %s", from.pid, reg.Service)
+		return
+	}
+	if reg.Op == "weights" { // not its registration: the process asks for the weights mux keeps, and closes
+		if br.Buffered() > 0 {
+			refuse(nc, "more than one line before the answer")
+			return
+		}
+		known()
+		nc.SetReadDeadline(time.Time{})
+		if err := svc.serveWeights(uc, p); err != nil && !s.quitting() {
+			s.logf("service %s: weights: %v", svc.name, err)
+			sendWithFile(uc, map[string]any{"op": "error", "message": err.Error()}, nil)
+		}
 		return
 	}
 	if reg.Kind != svc.kind {
