@@ -10,7 +10,8 @@ Measured with the dies cool (short runs; a long run heat-soaks dies 0 and 2, see
 Done (git log): persistent cooperative kernel a die a request; resident weights; TurboQuant 3.5-bit KV; MTP drafting
 (`spec 0|1`); 2 requests at once in resident slots of 262,144; counted 4-byte prefill exchange; paired 24-bit
 decode exchange words; DeltaNet conv fused into the recurrence; per-request DPM lock (`dpm 0|1`); flashd's engine
-protocol with in-kernel stop tokens.
+protocol with in-kernel stop tokens; prefix reuse in slot 1 (a run starts at the longest prefix its state or one of two
+checkpoints holds; `test/q27-prefix.jl`).
 
 Serving: a mux service (codex/PROTOCOL.md) on sentry, `qwen3.8-27b`: mux (`mux.service`, user) starts
 `/data/models/q27/qwen3.8-27b.jl` (with `codex/julia/Mux.jl` beside it) in `mux-qwen3.8-27b.scope`; clients at

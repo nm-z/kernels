@@ -1,8 +1,8 @@
 # q27-weights.jl: the weights of qwen3.8-27b.jl outlive the engine: mux keeps them, and the next engine maps them.
 # On a processor: the loader is the engine's own, taken out of qwen3.8-27b.jl as it stands, its two dies are host
 # memory (HostDie, a memfd where a card has a dma-buf), and mux is the real one.
-#   julia -t 4 test/q27-weights.jl MUX HEADER.gguf [DIR]
-# MUX: the mux binary. HEADER.gguf: the start of the served file (its metadata and tensor table; the workflow gets it).
+#   make q27-weights, or julia -t 4 test/q27-weights.jl MUX HEADER.gguf [DIR]
+# MUX: the mux binary. HEADER.gguf: the start of the served file, its metadata and tensor table (the Makefile gets it).
 # DIR gets a sparse file of the model's size with made-up contents for two layers, the MTP layer and the vocabulary
 # rows of two dies, 2 GB, and is removed.
 module Engine
@@ -28,7 +28,7 @@ end
 if get(ARGS, 1, "") == "engine"
     dir, path = ENV["Q27_DIR"], ENV["Q27_MODEL"]
     # the free memory of a die, as a card reports it: what mux keeps is not free
-    total = isfile("$dir/memory") ? parse(Int, read("$dir/memory", String)) : 8 << 30
+    total = parse(Int, read("$dir/memory", String))
     H = Engine.Mux.weights(); on = [(h.on, h.bytes) for h in values(H.held)]; close(H)
     @eval Engine freemem(dv::HostDie) = $total - sum((b for (o, b) in $on if o == diename(dv)); init = 0)
     t = @elapsed (dies, g) = Base.invokelatest(Engine.load_engine, path, Engine.DIES; layers = Engine.LAYERS)
@@ -91,6 +91,16 @@ function check(what, n0, want)
 end
 
 makemodel()
+# The free memory a die that makes the engine's own reckoning (balr) go where this test wants it, whatever the slots and
+# buffers take by now: TOTAL for 3 units; CLOSE below it, where 2 or fewer would be the choice anew and 3 still fit with
+# half the spare memory; and FEW, where 3 do not fit any more.
+const G = Engine.gguf(MODEL); const FREE = Ref(0)
+Core.eval(Engine, :(freemem(::HostDie) = $FREE[]))
+units(total, spare) = (FREE[] = total; Engine.balr(G, Engine.DIES, Dict{String,Engine.Mux.Segment}(), spare << 20))
+const TOTAL = first(t for t in (6<<30):(32<<20):(16<<30) if units(t, 512) == 3)
+const CLOSE = first(t for t in TOTAL:-(32<<20):0 if units(t, 512) < 3 && units(t, 256) == 3)
+const FEW = first(t for t in CLOSE:-(32<<20):0 if units(t, 256) < 3); const R = units(FEW, 512)
+memory(b) = write("$DIR/memory", string(b)); memory(TOTAL)
 mkpath("$DIR/services/w")
 port = let s = Engine.Mux.Sockets.listen(Engine.Mux.Sockets.localhost, 0); p = Engine.Mux.Sockets.getsockname(s)[2]; close(s); Int(p); end
 write("$DIR/mux.yaml", "listen: 127.0.0.1:$port\nsocket: $DIR/s.sock\nservices_dir: $DIR/services\nservices:\n  w: {up: true}\n")
@@ -113,19 +123,17 @@ try
     check("an engine killed after $k segments, the next", 0, (R = 3, kept = k, of = N))
     crash(); check("an engine killed after its load, the next", 1, (R = 3, kept = N, of = N))
     mux("restart", "w"); check("mux restart", 2, (R = 3, kept = N, of = N))
-    write("$DIR/memory", string(8 * 2^30 - 250 * 2^20)); mux("restart", "w")
-    check("250 MB less memory a die: 2 units would be the choice anew", 3, (R = 3, kept = N, of = N))
-    write("$DIR/memory", string(8 * 2^30 - 1200 * 2^20)); mux("restart", "w")
-    r = Base.invokelatest(() -> parse(Int, (until(() -> loads() == 5, "load"); split(readlines("$DIR/loads")[end])[2])))
-    r < 3 || error("1200 MB less memory left $r redundant units")
-    check("a changed layout: only its layers are read again", 4, (R = r, kept = length(Engine.DIES), of = N))
+    memory(CLOSE); mux("restart", "w")
+    check("less memory a die, where $(units(CLOSE, 512)) units would be the choice anew", 3, (R = 3, kept = N, of = N))
+    memory(FEW); mux("restart", "w")
+    check("a changed layout: only its layers are read again", 4, (R = R, kept = length(Engine.DIES), of = N))
     f = memfds(PID)[1]; open(io -> (seek(io, 4096); write(io, zeros(UInt8, 4096))), f, "r+")
-    mux("restart", "w"); check("a kept segment with other contents, as after a card's reset", 5, (R = r, kept = N - 1, of = N))
-    touch(MODEL); mux("restart", "w"); check("a changed file", 6, (R = r, kept = 0, of = N))
+    mux("restart", "w"); check("a kept segment with other contents, as after a card's reset", 5, (R = R, kept = N - 1, of = N))
+    touch(MODEL); mux("restart", "w"); check("a changed file", 6, (R = R, kept = 0, of = N))
     mux("down", "w"); until(() -> service()["state"] == "down", "down")
     n = length(memfds(PID)); global failed += n != 0 || kept() != 0
     println(n == 0 ? "ok    " : "WRONG ", "mux down: ", n, " descriptors left")
-    mux("up", "w"); check("mux up after it", 7, (R = r, kept = 0, of = N))
+    mux("up", "w"); check("mux up after it", 7, (R = R, kept = 0, of = N))
 finally
     kill(P); wait(P); rm(DIR; recursive = true)
 end
