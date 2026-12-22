@@ -350,10 +350,12 @@ struct KA
     spec::Int32                                            # decode with MTP drafts
     stp1::Int32; stp2::Int32                               # tokens that end a request (-1: none)
     rb::Int32; bal::Int32                                  # redundant FFN units a die (R); the load balance on (1) | off
+    rs::LP{Int32}                                          # a request's (first position to run, checkpoint position, positions in its state)
 end
 const NR = 2                                               # requests at once
 const DW = 4                                               # the widest decode forward (with MTP: 2 positions a request)
-@inline slp(A::KA, r, j) = ld(A.sl, 6Int64(r) + j)      # (S, ring, kc, vc, S backup, ring backup)
+const NSL = 8                                              # a request slot's addresses in sl
+@inline slp(A::KA, r, j) = ld(A.sl, NSL * Int64(r) + j)  # (S, ring, kc, vc, S backup, ring backup, checkpoint S, ring)
 const NMAT = 8                                             # matrix (and vector) slots a layer in the table
 const TABF = 66 * NMAT * 5                                 # where the f32-vector offsets start in the table
 const TOUT = Int64(270_000_000)                            # 10 s of the 27 MHz clock: a wait longer than this aborts
@@ -1176,6 +1178,7 @@ function tok_ph!(A::KA, slot::Int32, seq::Int32, nq::Int32, pfirst::Int32)
     r = ld(A.posr, pfirst + q); st!(A.tks, ix, r); n = ld(A.nem, r)
     A.d == Int32(0) && st!(A.out, ix, ld(A.rq, 4r + Int32(3)) + n)
     st!(A.nem, isstop(A, ix) ? ld(A.rq, 4r + Int32(2)) : n + Int32(1), r)
+    st!(A.rs, ld(A.posa, pfirst + q) + Int32(1), 3r + Int32(2))   # the positions in the request's state now
     done!(A, seq, t0, true)
 end
 # the forward's positions: prefill, positions a0 .. a0 + P - 1 of request r; decode (r < 0), the next position of
@@ -1265,9 +1268,10 @@ function stok_ph!(A::KA, slot::Int32, seq::Int32, nq::Int32)
         two && st!(A.out, g[2], ld(A.rq, 4r + Int32(3)) + n + Int32(1))
     end
     st!(A.nem, isstop(A, g[1]) || (two && isstop(A, g[2])) ? ng : n + (two ? Int32(2) : Int32(1)), r); st!(A.tks, acc ? g[2] : g[1], r); st!(A.msel, acc ? Int32(1) : Int32(0), r)
+    st!(A.rs, ld(A.posa, p) + (acc ? Int32(2) : Int32(1)), 3r + Int32(2))   # the positions in the request's state now (the draft's too if accepted)
     if !acc
         for f in (0, 1)
-            a = ld(A.sl, 6Int64(r) + f); st!(A.sl, ld(A.sl, 6Int64(r) + f + 4), 6Int64(r) + f); st!(A.sl, a, 6Int64(r) + f + 4)
+            a = ld(A.sl, NSL * Int64(r) + f); st!(A.sl, ld(A.sl, NSL * Int64(r) + f + 4), NSL * Int64(r) + f); st!(A.sl, a, NSL * Int64(r) + f + 4)
         end
     end
     acc && atadd(A.bar + 64, UInt32(1)); atadd(A.bar + 68, UInt32(1))   # (accepted, drafted: the acceptance rate)
@@ -1497,11 +1501,21 @@ end
 # (npos), then the decode steps of all of them together: a position a request a forward, or with MTP (spec) two
 # (the last token and the draft) and the MTP layer after. One call of fwd! (one copy of the forward in the kernel):
 # each loop turn picks the next forward.
+# request r's DeltaNet states and conv rings as they are now into its checkpoint (every thread of the die)
+function ckpt_ph!(A::KA, r::Int32)
+    S = reinterpret(LP{Float32}, slp(A, r, 0)); Rg = reinterpret(LP{Float32}, slp(A, r, 1))
+    CS = reinterpret(LP{Float32}, slp(A, r, 6)); CR = reinterpret(LP{Float32}, slp(A, r, 7))
+    i = Int64(gtid()); while i < Int64(48 * VHD * DK * DK); st!(CS, ld(S, i), i); i += nthr(A); end
+    i = Int64(gtid()); while i < Int64(48 * QKVD * 3); st!(CR, ld(Rg, i), i); i += nthr(A); end
+end
 function k_req!(A::KA)
     T = (@ROCStaticLocalArray(Float32, 32 * 64, false), @ROCStaticLocalArray(Float32, 32 * 64, false))   # the GEMM tiles
     tid() == Int32(0) && umin64(A.acct, memtime())
     seq = Int32(0); xs = Int32(0); xf = Int32(0); spec = A.spec != Int32(0) && A.mode == Int32(0)
-    r = Int32(0); a = Int32(0); prefill = true; pdone = Int32(0); nc = Int32(0); stop = false
+    # a request's prompt runs from its first position (the host restored the state of the positions before it, and
+    # their attention rows are still in the cache); its prefill stops at its checkpoint position too, where the state is
+    # copied into the checkpoint (the prefix the next request is likely to share)
+    r = Int32(0); a = ld(A.rs, 0); prefill = true; pdone = Int32(0); nc = Int32(0); stop = false
     while true
         cancelq!(A, nc); nc += Int32(1); gbar!(A)          # a cancel check each forward
         stopped(A) && break
@@ -1511,17 +1525,19 @@ function k_req!(A::KA)
         end
         if prefill
             ninp = ld(A.rq, 4r + Int32(1)); ngen = ld(A.rq, 4r + Int32(2))
-            P = min(A.npos, ninp - a); amax = a + P
+            ck = ld(A.rs, 3r + Int32(1))
+            P = min(A.npos, ninp - a, a < ck ? ck - a : A.npos); amax = a + P
             head = A.mode == Int32(1) || (a + P == ninp && ngen > Int32(0)); pfirst = A.mode == Int32(1) ? Int32(0) : P - Int32(1)
             mtp = spec && ngen > Int32(0)
             zero_ssq!(A, P); setpos_ph!(A, r, a, P); bal_begin!(A, true, P); gbar!(A)
             seq, xs, xf, nc, stop = fwd!(A, P, amax, seq, xs, xf, head, pfirst, mtp, head, P - Int32(1), true, T, nc)
             stop && break
             bal_end!(A)
+            a + P == ck && (ckpt_ph!(A, r); gbar!(A))
             # the prompt positions run so far, for the host's progress lines (die 0; host counter word 14)
             pdone += P; (A.d == Int32(0) && wgid() == Int32(0) && tid() == Int32(0)) && strel_sys(A.hf + 56, UInt32(pdone))
             a += P
-            a >= ninp && (r += Int32(1); a = Int32(0))
+            a >= ninp && (r += Int32(1); a = r < A.nreq ? ld(A.rs, 3r) : Int32(0))
         else
             P = Int32(0); amax = Int32(0); w = spec ? Int32(2) : Int32(1)
             for q in Int32(0):A.nreq-Int32(1)
@@ -1586,10 +1602,11 @@ end
 struct DState
     S::ROCVector{Float32}; ring::ROCVector{Float32}; kc::ROCVector{UInt8}; vc::ROCVector{UInt8}; maxctx::Int
     S2::ROCVector{Float32}; ring2::ROCVector{Float32}       # the backups (a verify forward's state after its first position)
+    CS::NTuple{2,ROCVector{Float32}}; CR::NTuple{2,ROCVector{Float32}}   # checkpoints 1, 2 (the prefix reuse, run!)
 end
-DState(maxctx) = DState(AMDGPU.zeros(Float32, 48 * VHD * DK * DK), AMDGPU.zeros(Float32, 48 * QKVD * 3),
-    AMDGPU.zeros(UInt8, 17 * maxctx * KVROW), AMDGPU.zeros(UInt8, 17 * maxctx * KVROW), maxctx,
-    AMDGPU.zeros(Float32, 48 * VHD * DK * DK), AMDGPU.zeros(Float32, 48 * QKVD * 3))
+zS() = AMDGPU.zeros(Float32, 48 * VHD * DK * DK); zR() = AMDGPU.zeros(Float32, 48 * QKVD * 3)
+DState(maxctx) = DState(zS(), zR(), AMDGPU.zeros(UInt8, 17 * maxctx * KVROW), AMDGPU.zeros(UInt8, 17 * maxctx * KVROW), maxctx,
+    zS(), zR(), (zS(), zS()), (zR(), zR()))
 function load_die(g::GGUF, hd, d, L, R)
     AMDGPU.device!(hd)
     m = load_layer(g, 64, d; att = true); p = "blk.64.nextn."
@@ -1607,7 +1624,7 @@ function balr(g::GGUF, devs)
     tb(t) = nrows(t) * rowbytes(t)
     wts = sum(tb, values(g.t)) ÷ ND + sum(tb(t) for t in values(g.t) if t.typ == GF32)
     unit = sum(tb(g.t["blk.$l.ffn_$m.weight"]) for l in 0:NL-1 for m in ("gate", "up", "down")) ÷ (4NFU)
-    slot = 2 * 17 * MAXCTX * KVROW + 2 * 4 * (48 * VHD * DK * DK + 48 * QKVD * 3)
+    slot = 2 * 17 * MAXCTX * KVROW + 4 * 4 * (48 * VHD * DK * DK + 48 * QKVD * 3)   # (the state, its backup, two checkpoints)
     np = 1024; buf = 4 * (2NE * np + 2 * 1536 * np + QKVD * np + 6 * (HD + 2) * max(np, NWG) + 2 * 256 * (NFU + 3) * np) +
         16 * 1100 * (cld(MAXCTX, np) + 8192 + 2)
     clamp((fr - wts - NR * slot - buf - (512 << 20)) ÷ unit, 0, 3)
@@ -1630,7 +1647,7 @@ function load_engine(path)
     dies, g
 end
 newstate(dies, maxctx) = [(AMDGPU.device!(D.dev); DState(maxctx)) for D in dies]
-freestate!(st) = foreach(s -> foreach(AMDGPU.unsafe_free!, (s.S, s.ring, s.kc, s.vc, s.S2, s.ring2)), st)
+freestate!(st) = foreach(s -> foreach(AMDGPU.unsafe_free!, (s.S, s.ring, s.kc, s.vc, s.S2, s.ring2, s.CS..., s.CR...)), st)
 
 # ---- the persistent kernel's host side ----
 addr(a) = reinterpret(Int64, UInt64(pointer(a)))
@@ -1665,12 +1682,13 @@ struct KDie
     posr::ROCVector{Int32}; posa::ROCVector{Int32}; tks::ROCVector{Int32}; sl::ROCVector{Int64}; rq::ROCVector{Int32}
     pk::ROCVector{Int32}; nem::ROCVector{Int32}; drf::ROCVector{Int32}; msel::ROCVector{Int32}
     R::Int                                                 # (the die's redundant FFN units)
+    rs::ROCVector{Int32}
 end
 function KDie(D::Die, npos)
     AMDGPU.device!(D.dev); z(n) = AMDGPU.zeros(Float32, n); zi(n) = AMDGPU.zeros(Int32, n)
     KDie(ktable(D), z(NE * npos), z(NE * npos), z(NE ÷ 16 * npos), z(NE ÷ 32 * npos), z(max(VPD * 10, 2 * 256 * (NFU + D.R) * npos, VPD * NSCORE)),
         z(2 * NWG * DW), z(QKVD * npos), z(1536 * npos), z(1536 * npos), z(6 * (HD + 2) * max(npos, NWG)),
-        zi(npos), AMDGPU.zeros(UInt32, 64), AMDGPU.zeros(Int64, npos), zi(npos), zi(npos), zi(NR), AMDGPU.zeros(Int64, 6NR), zi(4NR), zi(npos), zi(NR), zi(NR), zi(NR), D.R)
+        zi(npos), AMDGPU.zeros(UInt32, 64), AMDGPU.zeros(Int64, npos), zi(npos), zi(npos), zi(NR), AMDGPU.zeros(Int64, NSL * NR), zi(4NR), zi(npos), zi(NR), zi(NR), zi(NR), D.R, zi(3NR))
 end
 # page-locked host memory every die maps. p: what only the dies touch, the exchange words (2 phases x 2 slots x dies x
 # dies x npos x QTR) and the argmax exchange (2 slots x dies x DW); c: what the host reads or writes too, the counters
@@ -1733,26 +1751,31 @@ function kargs(K, hx::HostX, d, maxctx, acct, inp, nreq, mode, nwg, lg, npos, ri
        lp(Int32, inp), lp(Int32, k.rq), Int32(nreq), lp(Int32, hx.c + hx.tok), Int32(mode), Int32(nwg), lp(Int32, k.tok),
        lp(Int32, k.posr), lp(Int32, k.posa), lp(Int32, k.tks), Int32(npos), lp(Int64, k.ssq), Int32(rid),
        lp(Int32, k.pk), lp(Int32, k.nem), lp(Int32, k.drf), lp(Int32, k.msel), Int32(mode == 0 && SPEC[] ? 1 : 0),
-       Int32(stops[1]), Int32(stops[2]), Int32(k.R), Int32(BAL[] ? 1 : 0))
+       Int32(stops[1]), Int32(stops[2]), Int32(k.R), Int32(BAL[] ? 1 : 0), lp(Int32, k.rs))
 end
 # up to NR requests at once on the four dies, one dispatch a die. reqs: (input ids, tokens to generate) each, with
 # its state sts[r] (one DState a die). mode 0: greedy; mode 1: score one request\x27s input (the logits of every
 # position into lg, a die\x27s vocabulary rows). Returns each request\x27s tokens, each die\x27s (instruction, idle, wall)
-# seconds, and the prefill and decode seconds (die 0\x27s clock).
+# seconds, the prefill and decode seconds (die 0\x27s clock), and the positions in each request's state at the end.
 # (ctl: zero the progress and cancel words 12 .. 15 too; chat zeroes them itself, before it can see an EOF)
+# reuse[r] (default: from zero): (a0, from, ck, cb): the prompt runs from position a0 with the state as it is in the
+# slot (from 0: the state holds positions 0 .. a0 - 1), restored from checkpoint from (1, 2), or zeroed (from -1, a0 0);
+# the state after positions 0 .. ck - 1 goes into checkpoint cb (ck -1: none)
 # (run: the mux run it is for, whose power readings Mux.powered sends)
-function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1, -1), ctl = true, run = nothing)
+function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1, -1), ctl = true, run = nothing, reuse = nothing)
     dies = PE.dies; npos = mode == 1 ? min(PE.npos, NSCORE) : PE.npos; nr = length(reqs)
     1 <= nr <= NR || error("$nr requests: at most $NR at once")
     mc = minimum(s[1].maxctx for s in sts)
-    for (inp, ngen) in reqs
+    ru = reuse === nothing ? [(a0 = 0, from = -1, ck = -1, cb = 1) for _ in 1:nr] : reuse
+    for ((inp, ngen), u) in zip(reqs, ru)
         isempty(inp) && error("a request with no input tokens")
         length(inp) + ngen <= mc || error("request of $(length(inp) + ngen) positions: the state holds $mc")
+        0 <= u.a0 < length(inp) && (u.from >= 0 || u.a0 == 0) && (u.ck < 0 || u.a0 < u.ck < length(inp)) || error("reuse $u of a $(length(inp))-token prompt")
     end
     sum(last, reqs) <= PE.maxgen || error("$(sum(last, reqs)) tokens: the output holds $(PE.maxgen)")
     inp = Int32.(vcat(first.(reqs)...)); ioff = cumsum([0; length.(first.(reqs))]); ooff = cumsum([0; last.(reqs)])
     rq = Int32.(vcat([[ioff[r], length(reqs[r][1]), reqs[r][2], ooff[r]] for r in 1:nr]...))
-    nphase = (sum(cld(length(i), npos) for (i, _) in reqs) + maximum(last, reqs) + 2) * 1100; rid = (PE.rid[] += 1)
+    nphase = (sum(cld(length(i), npos) + 1 for (i, _) in reqs) + maximum(last, reqs) + 2) * 1100; rid = (PE.rid[] += 1)
     for i in [1:(ctl ? 8 : 6); 9:12]; unsafe_store!(Ptr{UInt64}(PE.hx.c + PE.hx.out), 0, i); end   # the counters, the FFN times
     Libc.memset(PE.hx.p, 0, 8 * 2 * ND * DW * NE)         # the decode exchange words (their tags restart)
     # the bar words: the load balance's splits and per-unit times from the last request (the same on every die), or
@@ -1766,8 +1789,12 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
 			fp = Ref{Ptr{Cvoid}}(); AMDGPU.HIP.hipExtMallocWithFlags(fp, 8 * (3 + 2nphase), AMDGPU.HIP.hipDeviceMallocFinegrained)
 			ah = unsafe_wrap(Array, Ptr{UInt64}(fp[]), 3 + 2nphase); fill!(ah, 0); ah[1] = typemax(UInt64); ah[4:2:end] .= typemax(UInt64); push!(accts, ah); a = pointer(ah)
 			up!(K.bar, b0); up!(K.rq, rq)
-			for r in 1:nr; fill!(sts[r][d].S, 0.0f0); fill!(sts[r][d].ring, 0.0f0); end   # a request starts from zero state
-			up!(K.sl, Int64[addr(getfield(sts[r][d], f)) for r in 1:nr for f in (:S, :ring, :kc, :vc, :S2, :ring2)]); up!(K.nem, zeros(Int32, NR))
+			for r in 1:nr                                     # the state a request starts from (ordered before the kernel: one stream)
+				s = sts[r][d]; f = ru[r].from
+				f < 0 ? (fill!(s.S, 0.0f0); fill!(s.ring, 0.0f0)) : f > 0 ? (copyto!(s.S, s.CS[f]); copyto!(s.ring, s.CR[f])) : nothing
+			end
+			up!(K.sl, Int64[addr(x) for (s, u) in zip((q[d] for q in sts), ru) for x in (s.S, s.ring, s.kc, s.vc, s.S2, s.ring2, s.CS[u.cb], s.CR[u.cb])])
+			up!(K.nem, zeros(Int32, NR)); up!(K.rs, Int32[x for u in ru for x in (u.a0, u.ck, 0)])
 			ib = dev(inp); push!(ibs, ib)
 			A = kargs(PE.K, PE.hx, d, mc, a, ib, nr, mode, PE.nwg, lgs === nothing ? nothing : lgs[d], npos, rid; stops)
 			d == 1 && at(:launch)
@@ -1790,6 +1817,13 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
 			ins = union_len(iv)                                # the phases overlap (an exchange writes while it reads)
 			push!(res, (ins, wall - ins, wall))
 			AMDGPU.HIP.hipFree(pointer(accts[d])); AMDGPU.unsafe_free!(ibs[d])
+			# a rejected draft swaps a request's state and its backup in sl (stok_ph!): the state back where the slot keeps it
+			slh = Array(PE.K[d].sl)
+			for r in 1:nr
+				s = sts[r][d]
+				slh[NSL*(r-1)+1] == addr(s.S) || (copyto!(s.S, s.S2); copyto!(s.ring, s.ring2))
+			end
+			AMDGPU.synchronize()
 		end
 		res, tpre, tdec
 	finally
@@ -1800,7 +1834,8 @@ function request!(PE::PEngine, reqs, sts, mode::Int; lgs = nothing, stops = (-1,
     any(!=(0), ab) && (error("persistent kernel aborted (a wait passed 10 s): $ab"))
     BALST[] = (R, bh[BWD+1:BWD+NBW])
     toks = [[Int(unsafe_load(Ptr{Int32}(PE.hx.c + PE.hx.tok), ooff[r] + i)) for i in 1:reqs[r][2]] for r in 1:nr]
-    toks, res, tpre, tdec
+    rsh = Array(PE.K[1].rs)
+    toks, res, tpre, tdec, [Int(rsh[3r]) for r in 1:nr]
 end
 if !isdefined(Main, :KWPE)
     const KWPE = Ref(2)                                    # waves a SIMD the persistent kernel is compiled for (2: 38.8 vs 31.6 tok/s decode at 1)
@@ -1871,9 +1906,50 @@ if !isdefined(Main, :NLRUN)
 end
 idlepct(res) = 100sum(r[2] for r in res) / sum(r[3] for r in res)
 
+# ---- prefix reuse (PROTOCOL.md: cache_n, the prompt tokens the engine already had) ----
+# A slot keeps what its state holds: live, the tokens of the positions in its state and attention rows now; and two
+# checkpoints of the state, each after a prefix of live (their tokens): 1 at the start of the last message of a
+# conversation turn's first run (the prefix a new user turn shares when the chat template drops the last turn's
+# reasoning), 2 at the start of the last message of the latest run (the prefix the next run of a tool loop shares).
+# A run's prompt starts at the longest of these that it begins with (and goes past); its state is restored from the
+# checkpoint, and only the rest is run. Its own checkpoint goes to 2 when it continued (from live or 2), else to 1.
+mutable struct Hist
+    live::Vector{Int}
+    ck::Vector{Vector{Int}}                                # (empty: none)
+end
+if !isdefined(Main, :HIST)
+    const HIST = Ref{Any}(nothing)                         # a Hist a slot (serve)
+end
+lcp(a, b) = (n = min(length(a), length(b)); i = 0; while i < n && a[i+1] == b[i+1]; i += 1; end; i)
+isprefix(t, v) = length(t) <= length(v) && lcp(t, v) == length(t)
+forget!(slots) = foreach(s -> (h = HIST[][s]; empty!(h.live); foreach(empty!, h.ck)), slots)   # (a request from zero there)
+# the reuse of a prompt in slot s: (a0, from, ck, cb), and whether it continues the last run
+function plan(s, ids, ims)
+    h = HIST[][s]; n = length(ids); a0 = 0; from = -1
+    length(h.live) < n && isprefix(h.live, ids) && !isempty(h.live) && ((a0, from) = (length(h.live), 0))
+    for c in 1:2
+        t = h.ck[c]; !isempty(t) && length(t) > a0 && length(t) < n && isprefix(t, ids) && ((a0, from) = (length(t), c))
+    end
+    k = findlast(==(ims), ids); ck = k !== nothing && k - 1 > a0 ? k - 1 : -1   # (the state before the last message's <|im_start|>)
+    (a0 = a0, from = from, ck = ck, cb = from == 0 || from == 2 ? 2 : 1)
+end
+# after the run: what the slot holds (nfed positions of prompt ++ out; 0: stopped in the prefill, whose last forward
+# may be half run: nothing but the checkpoints of what ran before)
+function settle!(s, ids, out, u, nfed, pdone)
+    h = HIST[][s]; seq = [ids; out]
+    if nfed > 0
+        h.live = seq[1:nfed]
+    else
+        empty!(h.live); seq = ids[1:min(u.a0 + pdone, length(ids))]
+    end
+    u.ck > 0 && u.ck <= u.a0 + pdone && (h.ck[u.cb] = ids[1:u.ck])
+    for c in 1:2; isprefix(h.ck[c], seq) || empty!(h.ck[c]); end
+end
+
 # ---- requests ----
 # greedy generation for one or two requests at once (each: its prompt ids and n new tokens), in the resident slots
 function gen(io, PE::PEngine, vocab, reqs)
+    forget!(1:length(reqs))
     toks, res, tp, td = request!(PE, reqs, SLOTS[][1:length(reqs)], 0)
     for t in toks; println(io, "text: ", repr(detok(vocab, t))); end
     @printf(io, "prefill %.2f tok/s\ndecode %.2f tok/s\nidle time %.1f%%\n", sum(length(i) for (i, _) in reqs) / tp, sum(n - 1 for (_, n) in reqs) / td, idlepct(res))
@@ -1882,6 +1958,7 @@ end
 function kl(io, PE::PEngine, ids, refpath, n)
     dies = PE.dies
     lgs = [(AMDGPU.device!(D.dev); AMDGPU.zeros(Float32, n * VPD)) for D in dies]
+    forget!(1:1)
     _, res, tp, _ = request!(PE, [(ids[1:n], 0)], SLOTS[][1:1], 1; lgs)
     Lg = Matrix{Float32}(undef, NV, n)
     for (D, a) in zip(dies, lgs)
@@ -1940,7 +2017,7 @@ function serve(path, console)
     dies, g = load_engine(path)
     Mux.level!(pci.(dies), "auto")                         # (a previous engine killed mid-request left them forced high)
     SRV[] =(dies = dies, g = g, vocab = g.kv["tokenizer.ggml.tokens"], file = abspath(@__FILE__))
-    SLOTS[] = [newstate(dies, MAXCTX) for _ in 1:NR]
+    SLOTS[] = [newstate(dies, MAXCTX) for _ in 1:NR]; HIST[] = [Hist(Int[], [Int[], Int[]]) for _ in 1:NR]
     pinit()
     if console !== nothing
         ispath(console) && rm(console)
@@ -1974,15 +2051,17 @@ function run!(r)
     for i in 1:nnew; unsafe_store!(outp, Int32(-1), i); end
     hw(i) = Ptr{UInt32}(PE.hx.c + PE.hx.out + 4i)         # host words: 13 cancel, 14 the prompt positions run
     for i in 12:15; unsafe_store!(hw(i), UInt32(0)); end
-	job = Threads.@spawn request!(PE, [(ids, nnew)], SLOTS[][1:1], 0; stops, ctl = false, run = r.id)
-    n = 0; stopped = false
+    ims = something(findfirst(==("<|im_start|>"), SRV[].vocab), 0) - 1
+    u = plan(1, ids, ims); Mux.cached!(r, u.a0)           # the prefix slot 1 already holds: only the rest runs
+    job = Threads.@spawn request!(PE, [(ids, nnew)], SLOTS[][1:1], 0; stops, ctl = false, run = r.id, reuse = [u])
+    n = 0; stopped = false; out = Int[]
     function pump()
         new = Int[]
         while n < nnew
             t = unsafe_load(outp, n + 1); t < 0 && break
             n += 1; push!(new, t); (t == stops[1] || t == stops[2]) && (stopped = true)
         end
-        Mux.tokens!(r, new)
+        append!(out, new); Mux.tokens!(r, new)
     end
     # the idle % so far, measured off the token path (a copy can wait behind the kernels)
     st = liveidle_state()
@@ -1997,10 +2076,13 @@ function run!(r)
         Mux.cancelled(r) && unsafe_store!(hw(13), UInt32(1))
         sleep(0.005)
     end
-    res = fetch(job); pump(); wait(sampler)
-    pt = length(ids) / res[3]; dt = max(n - 1, 0) / max(res[4], 1e-9); idle = idlepct(res[2])
+    res = try fetch(job) catch; forget!(1:1); rethrow() end   # (a failed run leaves the slot's state unknown)
+    pump(); wait(sampler)
+    settle!(1, ids, out, u, res[5][1], Int(unsafe_load(hw(14))))
+    pt = (length(ids) - u.a0) / res[3]; dt = max(n - 1, 0) / max(res[4], 1e-9)
+    idle = idlepct(res[2])
     Mux.done!(r; prefill_tps = pt, decode_tps = dt, idle_pct = idle, stopped)
-    @printf("run %s: %d prompt, %d out, prefill %.2f tok/s, decode %.2f tok/s, idle time %.1f%%%s\n", r.id, length(ids), n,
+    @printf("run %s: %d prompt (%d held), %d out, prefill %.2f tok/s, decode %.2f tok/s, idle time %.1f%%%s\n", r.id, length(ids), u.a0, n,
             pt, dt, idle, Mux.cancelled(r) ? " (cancelled)" : ""); flush(stdout)
 end
 function handle(c, line)
