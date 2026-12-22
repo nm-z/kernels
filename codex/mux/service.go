@@ -643,7 +643,7 @@ func (e *Service) runOnce() (res runResult) {
 	// the process is gone: nothing it started may stay
 	p.reap()
 	if stopWhy == "" { // it exited by itself: what it said last decides how it ended
-		p.readOut()
+		p.readOut(e.s)
 		select {
 		case failWhy = <-e.failReq:
 			stopWhy = "fail"

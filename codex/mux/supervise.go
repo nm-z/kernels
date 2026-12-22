@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -200,15 +201,14 @@ func (p *proc) addConn(c *svcConn) {
 }
 
 // readOut waits until every line the exited process has sent is read and acted on.
-func (p *proc) readOut() {
+func (p *proc) readOut(s *Server) {
+	s.hear(time.Now().Add(readOutLimit)) // (a silent connection of somebody else takes no time from the lines below)
 	p.mu.Lock()
 	conns := p.conns
 	p.mu.Unlock()
-	limit := time.After(readOutLimit)
+	limit := time.Now().Add(readOutLimit)
 	for _, c := range conns {
-		select {
-		case <-c.read:
-		case <-limit:
+		if !waitUntil(c.read, limit) {
 			return
 		}
 	}
@@ -263,20 +263,38 @@ type syscallConn interface {
 	SyscallConn() (syscall.RawConn, error)
 }
 
-// inService reports whether pid is one of the processes mux started for p: in its scope, or (no
-// systemd) its descendant.
-func (p *proc) contains(pid int) bool {
+// peer is the process that opened a connection, and what it was part of when mux looked. It may be gone by the time
+// its first line is read.
+type peer struct {
+	pid, uid int
+	cgroup   string
+	parents  []int
+}
+
+func peerOf(c syscallConn) (peer, error) {
+	pid, uid, err := peerCred(c)
+	if err != nil {
+		return peer{}, err
+	}
+	from := peer{pid: pid, uid: uid}
+	b, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+	from.cgroup = string(b)
+	for up := parentPID(pid); up > 1 && len(from.parents) < 64; up = parentPID(up) {
+		from.parents = append(from.parents, up)
+	}
+	return from, nil
+}
+
+// contains reports whether a peer is one of the processes mux started for p: the first one, which may have exited,
+// or one in its scope, or (no systemd) one of its descendants.
+func (p *proc) contains(from peer) bool {
+	if from.pid == p.pid {
+		return true
+	}
 	if p.scope != "" {
-		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
-		return err == nil && strings.Contains(string(b), "/"+p.scope)
+		return strings.Contains(from.cgroup, "/"+p.scope)
 	}
-	for i := 0; i < 64 && pid > 1; i++ {
-		if pid == p.pid {
-			return true
-		}
-		pid = parentPID(pid)
-	}
-	return false
+	return slices.Contains(from.parents, p.pid)
 }
 
 func parentPID(pid int) int {
