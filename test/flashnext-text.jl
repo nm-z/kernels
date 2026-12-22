@@ -4,6 +4,7 @@
 # model and about 10 GB of memory.
 #   julia -t auto test/flashnext-text.jl gguf|original OUT [LAYERS]
 #   julia -t auto test/flashnext-text.jl parts             (checks the attention alone, without weights)
+#   julia test/flashnext-text.jl versus OUT1 OUT2          (compares two runs position by position)
 # gguf: the 2-bit GGUF that flashnext.jl runs. original: the BF16 checkpoint it was made from. OUT gets positions.tsv
 # (each position's loss and choice), layers.tsv (each attention layer on equal inputs), summary.json and, for the GGUF,
 # attention/ (inputs and results of each attention layer, to run an engine's kernels on). LAYERS below 48 leaves out
@@ -618,4 +619,15 @@ function parts()
     end
     exit(failed == 0 ? 0 : 1)
 end
-ARGS == ["parts"] ? parts() : main(ARGS[1], ARGS[2], length(ARGS) > 2 ? parse(Int, ARGS[3]) : 48)
+# two runs over the same text, position by position: OUT of the first against OUT of the second
+function versus(a, b)
+    read_(d) = (L = split.(readlines(joinpath(d, "positions.tsv")), '\t'); Dict(h => parse.(Float64, getindex.(L[2:end], i)) for (i, h) in enumerate(L[1])))
+    A, B = read_(a), read_(b); A["next id"] == B["next id"] || error("the runs read different texts")
+    n = length(A["next id"]); println("| Positions | Count | Loss, first | Loss, second | Difference | Its standard error | Same choice |\n|---|---|---|---|---|---|---|")
+    for (nm, J) in (("0 to 2,050", 1:2051), ("2,051 on", 2052:n)), w in ("native", "every")
+        x, y = A["loss $w"][J], B["loss $w"][J]; d = x .- y; m = mean_(d)
+        @printf("| %s, %s | %d | %.4f | %.4f | %.4f | %.4f | %.1f%% |\n", nm, w, length(J), mean_(x), mean_(y), m, sqrt(sum(abs2, d .- m) / (length(d) - 1) / length(d)),
+            100 * count(A["choice $w"][J] .== B["choice $w"][J]) / length(J))
+    end
+end
+ARGS == ["parts"] ? parts() : ARGS[1] == "versus" ? versus(ARGS[2], ARGS[3]) : main(ARGS[1], ARGS[2], length(ARGS) > 2 ? parse(Int, ARGS[3]) : 48)
