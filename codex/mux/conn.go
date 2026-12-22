@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,6 +33,9 @@ func (r *runID) UnmarshalJSON(b []byte) error {
 // msg is any line a service sends, of any kind. Fields whose absence is a protocol violation are pointers.
 type msg struct {
 	Op string `json:"op"`
+
+	// the first line when dsh leads the mux of another machine here (place.go)
+	From string `json:"from"`
 
 	// register
 	Service   string `json:"service"`
@@ -338,7 +342,60 @@ func (s *Server) serveSocket() {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go s.handleConn(nc)
+		go s.handleConn(nc, s.hello())
+	}
+}
+
+// hello notes a connection that mux has just taken. known is called when it is known as a service's, or refused.
+func (s *Server) hello() (known func()) {
+	ch := make(chan struct{})
+	s.hmu.Lock()
+	s.hellos[ch] = struct{}{}
+	s.hmu.Unlock()
+	return sync.OnceFunc(func() {
+		s.hmu.Lock()
+		delete(s.hellos, ch)
+		s.hmu.Unlock()
+		close(ch)
+	})
+}
+
+// hear returns when every connection opened before it was called is known as a service's or refused, or at the limit.
+func (s *Server) hear(limit time.Time) {
+	// the socket hands connections over in their order: when this one is answered, mux has taken all before it
+	if nc, err := net.DialTimeout("unix", s.cfg.Socket, time.Until(limit)); err == nil {
+		nc.SetDeadline(limit)
+		nc.Write([]byte("\n")) // (no register line: refused)
+		io.Copy(io.Discard, nc)
+		nc.Close()
+	}
+	s.hmu.Lock()
+	waiting := make([]chan struct{}, 0, len(s.hellos))
+	for ch := range s.hellos {
+		waiting = append(waiting, ch)
+	}
+	s.hmu.Unlock()
+	for _, ch := range waiting {
+		if !waitUntil(ch, limit) {
+			return
+		}
+	}
+}
+
+// waitUntil reports whether ch was closed before the limit.
+func waitUntil(ch <-chan struct{}, limit time.Time) bool {
+	t := time.NewTimer(time.Until(limit))
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+	}
+	select {
+	case <-ch: // (both were ready)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -350,13 +407,14 @@ func refuse(nc net.Conn, format string, args ...any) {
 	nc.Close()
 }
 
-func (s *Server) handleConn(nc net.Conn) {
+func (s *Server) handleConn(nc net.Conn, known func()) {
 	defer nc.Close()
+	defer known()
 	uc, ok := nc.(*net.UnixConn)
 	if !ok {
 		return
 	}
-	pid, uid, err := peerCred(uc)
+	from, err := peerOf(uc)
 	if err != nil {
 		refuse(nc, "cannot read the peer credentials: %v", err)
 		return
@@ -369,7 +427,11 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 	var reg msg
-	if err := json.Unmarshal(line, &reg); err != nil || (reg.Op != "register" && reg.Op != "weights") {
+	if err := json.Unmarshal(line, &reg); err == nil && reg.From != "" && from.uid == os.Getuid() {
+		known() // the mux of another machine is no service of this one
+		s.answerMux(nc, br, reg.From)
+		return
+	} else if err != nil || (reg.Op != "register" && reg.Op != "weights") {
 		refuse(nc, "the first line must be a register or weights")
 		return
 	}
@@ -378,8 +440,8 @@ func (s *Server) handleConn(nc net.Conn) {
 		refuse(nc, "unknown service %q", reg.Service)
 		return
 	}
-	if uid != os.Getuid() {
-		refuse(nc, "peer uid %d is not mux's", uid)
+	if from.uid != os.Getuid() {
+		refuse(nc, "peer uid %d is not mux's", from.uid)
 		return
 	}
 	// the supervision loop records the process right after starting it; a very quick service may be first
@@ -393,9 +455,9 @@ func (s *Server) handleConn(nc net.Conn) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if p == nil || !p.contains(pid) {
-		s.logf("%s for %s refused: pid %d is not in the process mux started", reg.Op, reg.Service, pid)
-		refuse(nc, "peer pid %d is not a process mux started for service %s", pid, reg.Service)
+	if p == nil || !p.contains(from) {
+		s.logf("%s for %s refused: pid %d is not in the process mux started", reg.Op, reg.Service, from.pid)
+		refuse(nc, "peer pid %d is not a process mux started for service %s", from.pid, reg.Service)
 		return
 	}
 	if reg.Op == "weights" { // not its registration: the process asks for the weights mux keeps, and closes
@@ -403,6 +465,7 @@ func (s *Server) handleConn(nc net.Conn) {
 			refuse(nc, "more than one line before the answer")
 			return
 		}
+		known()
 		nc.SetReadDeadline(time.Time{})
 		if err := svc.serveWeights(uc, p); err != nil && !s.quitting() {
 			s.logf("service %s: weights: %v", svc.name, err)
@@ -438,11 +501,13 @@ func (s *Server) handleConn(nc net.Conn) {
 	c := newSvcConn(svc, nc, &reg)
 	defer close(c.read)
 	p.addConn(c) // before the service is told: it may send its last line and exit at once
+	known()
 	ack := map[string]any{"op": "registered"}
 	if svc.kind == KindEngine || svc.kind == KindShim {
 		ack["ctx"] = svc.cfg.Ctx
 	}
-	if err := c.send(ack); err != nil {
+	// (a service that has sent its lines and exited cannot be told any more, but its lines are still here)
+	if err := c.send(ack); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
 		return
 	}
 	if err := svc.attach(c); err != nil {
@@ -451,7 +516,7 @@ func (s *Server) handleConn(nc net.Conn) {
 	}
 	p.setRegistered()
 	nc.SetReadDeadline(time.Time{})
-	s.logf("service %s (%s) registered (pid %d, positions %d, max_new %d, slots %d, vision %v, dims %d)", svc.name, svc.kind, pid, reg.Positions, reg.MaxNew, c.slots, reg.Vision, reg.Dims)
+	s.logf("service %s (%s) registered (pid %d, positions %d, max_new %d, slots %d, vision %v, dims %d)", svc.name, svc.kind, from.pid, reg.Positions, reg.MaxNew, c.slots, reg.Vision, reg.Dims)
 	rerr := c.readLoop(br)
 	c.close()
 	c.loseRuns()

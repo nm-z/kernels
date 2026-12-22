@@ -34,19 +34,48 @@ func TestDeviceOn(t *testing.T) {
 	}
 }
 
-// The table lists services only: no row for a machine without any, no LAST RUN column.
-func TestPrintServicesRows(t *testing.T) {
+func TestRefusalText(t *testing.T) {
+	const why = "not started: missing: 4x Radeon Pro V340; here: 1x Radeon 540"
+	if got := refusalText("POST /x", []byte(`{"error":{"code":"no_room","message":"`+why+`","param":null}}`+"\n")); got != why {
+		t.Errorf("got %q", got)
+	}
+	if got := refusalText("POST /x", []byte("bad gateway\n")); got != "POST /x: bad gateway" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// What stands under the table: why a service is not started, and that one runs without a lease.
+func TestPrintServicesReasons(t *testing.T) {
+	out := printed(func() {
+		printServices([]hostServices{{Host: "sentry", Data: []mux.ServiceInfo{
+			{Name: "a", State: "down", Reason: "not started: 812 MiB of memory are left"},
+			{Name: "b", State: "up", NoLease: "dsh: there is no op place"},
+			{Name: "c", State: "up", Lease: "sentry-1"}}}})
+	})
+	if !strings.HasSuffix(out, "\nsentry/a: not started: 812 MiB of memory are left\nsentry/b: no lease, dsh: there is no op place\n") {
+		t.Errorf("table:\n%s", out)
+	}
+}
+
+func printed(f func()) string {
 	r, w, _ := os.Pipe()
 	stdout := os.Stdout
 	os.Stdout = w
-	printServices([]hostServices{
-		{Host: "archy", Data: []mux.ServiceInfo{{Name: "nemotron-3-embed-8b", Kind: "embed", State: "starting", Ctx: 131072, Device: "archy 2x Tesla M60"}}},
-		{Host: "benji", Error: "unreachable: no route to host"},
-	})
+	f()
 	w.Close()
 	os.Stdout = stdout
 	b, _ := io.ReadAll(r)
-	out := string(b)
+	return string(b)
+}
+
+// The table lists services only: no row for a machine without any, no LAST RUN column.
+func TestPrintServicesRows(t *testing.T) {
+	out := printed(func() {
+		printServices([]hostServices{
+			{Host: "archy", Data: []mux.ServiceInfo{{Name: "nemotron-3-embed-8b", Kind: "embed", State: "starting", Ctx: 131072, Device: "archy 2x Tesla M60"}}},
+			{Host: "benji", Error: "unreachable: no route to host"},
+		})
+	})
 	if strings.Contains(out, "benji") || strings.Contains(out, "unreachable") || strings.Contains(out, "LAST RUN") {
 		t.Errorf("table:\n%s", out)
 	}

@@ -44,7 +44,8 @@ gguf: /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf   # engine: tokenizer 
 ctx: 262144                        # engine, shim: context window broadcast to clients
 efforts: [none, low, medium, high, xhigh]   # engine default; a shim takes every effort a client sends
 vision: false
-device: 4x Radeon Pro V340 (gfx900)   # the cards it needs, as lspci names them; mux says when they are missing
+device: 4x Radeon Pro V340 (gfx900)   # the cards it needs, as lspci names them; without them it does not start
+needs: {gpu: {kind: gfx900, dies: 4, memory_mib: 7549, alone: true}}   # what it takes while it runs (below)
 command: [/usr/bin/julia, -t, "24", qwen3.8-27b.jl, --model, /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf]
 cwd: /data/models/q27
 env: {JULIA_DEPOT_PATH: /data/julia-depot}
@@ -67,6 +68,46 @@ services:
 The process gets `MUX_SOCK` and `MUX_SERVICE=<name>`. States: `down` · `starting` (running, not
 registered yet) · `up` · `busy` · `failed` (exited or broke rule 5; `restart: on-failure` retries after
 10 s, 20 s, 40 s … 5 min) · `done` (a job that finished).
+
+### Where a service starts
+
+mux ranks no machines. The dsh daemon of each machine knows what is free there and what is promised to whom
+(nm-z/dsh, docs/placement.md), and mux asks the one of its own machine, over `$XDG_RUNTIME_DIR/nates-dsh.sock`.
+`needs` in `service.yaml` is what it asks with, in dsh's words:
+
+| field | meaning | when it is left out |
+|---|---|---|
+| `memory_mib` | main memory of its own, without files in the cache | dsh takes 1024 |
+| `cores` | processors it keeps busy | dsh takes 1 |
+| `gpu.kind` | the kind of card as dsh names it, `gfx900` for example | any |
+| `gpu.dies` | how many dies; a card with two counts twice | 1 |
+| `gpu.memory_mib` | graphics memory on **each** die | 0 |
+| `gpu.alone` | nobody else may use these dies | false |
+| `files`, `programs` | what must be there. mux adds `gguf`, `cwd` and the program of `command`, when they are full paths outside the service's folder | none |
+
+A need counts until it is used, so write what was measured. A word that is not in this table is refused.
+
+- **`up`** asks for a lease on any machine whose mux has the service. `?on=MACHINE` (`mux up NAME -on MACHINE`) names one.
+  dsh picks, mux starts the service there and rewrites `up:` there. A service that only another machine's mux has can be
+  started from here as well.
+- **A service that is `up: true`** and starts by itself, after a crash or with mux, asks for a lease on its own machine.
+  Without room it is `failed` and tries again like after any failure.
+- **The lease ends with the process**, however that ends: mux binds it to the pid (`bind`).
+- **Without room nothing starts.** `up` answers 409 with the reason and its numbers, and leaves `up:` as it is. `reason` in
+  `/v1/services` keeps it.
+- **When dsh does not answer** within 10 seconds, or is too old to give places, the service starts on its own machine and
+  `no_lease` says why it has none. Before that mux looks for itself whether the cards of `device`, the files and the memory
+  are there, and how much graphics memory is free where the driver tells the kernel (AMD). What others were promised it
+  cannot know.
+- **A service without `needs`** asks for no lease and starts on the machine it is asked on, when the cards of `device` are there.
+- The process gets the dies of its lease as `DSH_GPUS`, their addresses on the bus with commas between them.
+  `ROCR_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` hide the others from it. `env` in `service.yaml` has the last word.
+
+Between two muxes: each offers its services that have `needs` to dsh as `mux/NAME`, on its service socket, for the machines
+of `fleet`. dsh leads a mux there with `connect` and says first who comes, `{"from":"MACHINE"}`. Then comes one line,
+`{"op":"needs","service":NAME}` or `{"op":"up","service":NAME,"lease":ID,"gpus":[…]}`, and one answer with `ok` and `needs` or
+`info`, or with `text`. An `up` without a lease is refused: leases come from the daemon of the machine itself, so only that
+machine decides what starts on it.
 
 ## Service ↔ mux (Unix socket, one JSON object per line)
 
@@ -199,6 +240,12 @@ What an engine has to do:
 `qwen3.8-27b.jl` does this (`load_engine`, with the client in `julia/Mux.jl`), one segment a layer and die.
 `GET /v1/services` shows `weights` (`segments`, `bytes`) of each service mux keeps some for.
 
+**Its place after a crash.** Kept weights are graphics memory in use, and the lease of a service ends with its process.
+For a service whose weights it keeps, mux therefore asks dsh for the memory that is missing besides them, and with
+`free_share` 0, since a die with weights on it is not nine tenths free. When dsh gives other dies, or refuses the
+service twice in a row, mux drops the weights and asks for the whole need. So the weights can delay a start and never
+prevent it.
+
 HIP's own IPC handles (`hipIpcGetMemHandle`) are the same dma-bufs behind a socket of the exporting process. They are
 not used here: with ROCm 7.2.4 the exporter keeps a libdrm reference to the buffer that `hipFree` does not drop, so
 the memory of a dropped segment would not come back before the holder ends.
@@ -216,17 +263,26 @@ reading its log.
 ### Request power measurements
 
 An instrumented engine emits `dpm` with the mux run ID in `data.run` and
-ordered arrays `dies` (PCI identifiers), `force` (read back from
-`power_dpm_force_performance_level`) and `sclk` (active graphics clock
-state numbers). Keep the die order fixed for a run. Read failures go in
-`data.error`. The phases in `data.phase` are
+one entry a card, in an order that stays the same for a run, in
+`dies` (PCI addresses), `force` (read back from
+`power_dpm_force_performance_level`), `sclk` (the graphics clock's active
+state in `pp_dpm_sclk`) and `top` (its highest state). State 0 is the lowest,
+and a clock in deep sleep, which the driver lists as `S:`, counts as 0. A
+failed reading goes in `data.error`. The phases in `data.phase` are
 
-- `before` before changing clocks
+- `before` before the clocks are forced high
 - `launch` immediately before the first kernel submission
-- `running` after submission and periodically until synchronization
-- `after` once all dies return to idle or the settling interval expires
+- `running` after submission, first once every card has reached its highest
+  state or 5 s have passed, then every 200 ms until synchronization
+- `after` once every card is back at auto in state 0 or 5 s have passed
 
-For Qwen3.8-27B set `KERNEL_DPM_TRACE=1` in the engine environment.
+The clock follows the level with a delay: a Radeon RX 550 took 0.3 s from
+state 0 to state 7 and 1.2 s back.
+
+`Mux.powered` in `codex/julia/Mux.jl` does all of it for a Julia engine on amdgpu
+cards: it forces the clocks high, sets them back however the run ends, and sends the
+readings when the engine's environment has `KERNEL_DPM_TRACE=1`.
+
 From the repository root on a machine with the patched Codex CLI,
 Konsole, kwin-mcp, Tesseract, bubblewrap and a Codex model catalog, run
 
@@ -252,10 +308,11 @@ the run's measurements. The observer stops after 230 seconds.
 | `POST /v1/embeddings` | the OpenAI embeddings API; embed services |
 | `GET /health?model=NAME` | 200 when NAME accepts requests, 503 when disconnected or stopping, 404 for unknown models. Without a model, all enabled embedding services must be ready. A server with no embedding services reports liveness. |
 | `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","model_info","vision","state"}]}`; `model_info` only where a shim reported it |
-| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, models, model_info`, `desktops` for a shim that has opened a browser desktop, and `broken` while a shim's provider does not work |
+| `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, lease, no_lease, models, model_info`, `desktops` for a shim that has opened a browser desktop, and `broken` while a shim's provider does not work |
 | `GET /v1/capacity` | each shim's `source, state, remaining, reset_time, tokens_served_today`; absent provider facts are empty strings |
-| `POST /v1/services/NAME/up`, `.../down` | change the desired state (rewrites mux.yaml) |
-| `POST /v1/services/NAME/restart` | end the service's process and start a new one; its weights stay. 409 when the service is down |
+| `POST /v1/services/NAME/up[?on=MACHINE]` | start it where there is room and rewrite mux.yaml there; the answer is the service, with `host` when it is on another machine; 409 with the reason when it is not started |
+| `POST /v1/services/NAME/down` | stop it here (rewrites mux.yaml); its weights go with it |
+| `POST /v1/services/NAME/restart` | end its process here and start a new one; its weights stay. 409 when it is down |
 | `GET /v1/events?since=TS` | SSE: the recorded events since `TS`, then live ones (state changes, runs, stats, routes, job progress) |
 
 Every event is also appended to `~/.local/state/mux/events.db` (SQLite: `events(ts, service, run, type,

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -229,5 +230,73 @@ func TestWeightsRefusals(t *testing.T) {
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if b, _ := io.ReadAll(c); !strings.Contains(string(b), "refused") || strings.Contains(string(b), "segments") {
 		t.Fatalf("a stranger asked for the weights: %q", b)
+	}
+}
+
+// Weights that mux keeps are memory in use to dsh. Here dsh gives out one die of 8 MiB by its own rule: enough memory
+// free, and nine tenths of it for `alone` unless free_share says otherwise. The service needs 6 MiB, and 4 of them are
+// its weights.
+func TestKeptWeightsDoNotKeepTheServiceOut(t *testing.T) {
+	const die = 8
+	d := startDsh(t, "one")
+	var mu sync.Mutex
+	old, elsewhere := false, false // a dsh that does not know free_share; one that has only another die
+	set := func(o, other bool) { mu.Lock(); old, elsewhere = o, other; mu.Unlock() }
+	d.mu.Lock()
+	d.answer = func(place map[string]any) map[string]any {
+		gpu := place["needs"].(object)["gpu"].(object)
+		asked, _ := gpu["memory_mib"].(float64)
+		mu.Lock()
+		defer mu.Unlock()
+		if elsewhere && keptHere() > 0 {
+			return object{"ok": true, "target": "one", "here": true, "lease": "one-other", "gpus": []string{"another"}}
+		}
+		share, said := gpu["free_share"].(float64)
+		if !said || old {
+			share = 0.9
+		}
+		if free := float64(die - keptHere()); free < asked || free < share*die {
+			return object{"ok": false, "error": "no_room", "text": fmt.Sprintf("%v of %d MiB are free", free, die)}
+		}
+		return object{"ok": true, "target": "one", "here": true, "lease": "one-00000001", "gpus": []string{"host"}}
+	}
+	d.mu.Unlock()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "keys"), []byte("a b c d"), 0o644)
+	e := startMuxOpts(t, Options{dsh: d.client()}, epSpec{name: "w", scenario: "weights", restart: "on-failure",
+		needs:    &Needs{GPU: &GPUNeeds{Dies: 1, MemoryMiB: 6, Alone: true}},
+		extraEnv: map[string]string{"MUX_FAKE_OUT": dir}})
+	loads := 0
+	step := func(what, want string) {
+		t.Helper()
+		loads++
+		waitFor(t, 20*time.Second, what, func() bool {
+			b, _ := os.ReadFile(filepath.Join(dir, "weights"))
+			return strings.Count(string(b), "loaded\n") == loads
+		})
+		b, _ := os.ReadFile(filepath.Join(dir, "weights"))
+		if got := strings.Split(string(b), "loaded\n")[loads-1]; strings.Count(got, want) != 4 {
+			t.Fatalf("%s: want 4 segments %s, have %q", what, want, got)
+		}
+		e.waitState("w", StateUp, 10*time.Second)
+	}
+	crash := func() { syscallKill(e.srv.Service("w").Info().PID) }
+	step("the first load", "made")
+	crash()
+	step("after a crash", "mapped")
+	asks := d.heard("place")
+	if gpu := asks[len(asks)-1]["needs"].(object)["gpu"].(object); gpu["memory_mib"] != 2.0 || gpu["free_share"] != 0.0 || gpu["alone"] != true {
+		t.Errorf("asked for %v, want the 2 MiB that are missing, alone, on a die that need not be empty", gpu)
+	}
+	e.post("/v1/services/w/restart", "").Body.Close()
+	step("after a restart", "mapped")
+	set(true, false)
+	crash()
+	step("under a dsh that wants the die empty", "made") // refused twice, then without the weights
+	set(false, true)
+	crash()
+	step("on another die", "made")
+	if ends := d.heard("end"); len(ends) == 0 || ends[len(ends)-1]["lease"] != "one-other" {
+		t.Errorf("the place it did not take was not given back: %v", ends)
 	}
 }

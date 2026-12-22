@@ -159,6 +159,77 @@ function done!(r::Run; prefill_tps, decode_tps, idle_pct, stopped::Bool)
 end
 fail!(r::Run, msg) = (r.finished || send(r, jobj(:op => "error", :id => r.id, :message => msg)); r.finished = true)
 
+# ---- the cards' power states (PROTOCOL.md, "Request power measurements") ----
+# A card is its PCI address ("0000:04:00.0"); the files are amdgpu's (docs.kernel.org/gpu/amdgpu/thermal.html).
+const PCI = Ref("/sys/bus/pci/devices")
+levelfile(card) = joinpath(PCI[], card, "power_dpm_force_performance_level")
+"Set the cards' performance level, `auto` or `high`. A card that does not take it shows in what `power` reads back."
+level!(cards, level) = foreach(c -> try write(levelfile(c), level) catch end, cards)
+"""
+    power(card)
+
+The level the driver reports, the graphics clock's active state and its highest one. State 0 is the lowest; a clock in
+deep sleep, which the driver lists as `S:`, counts as 0.
+"""
+function power(card)
+	force = String(strip(read(levelfile(card), String))); state = -1; top = -1
+	for line in eachline(joinpath(PCI[], card, "pp_dpm_sclk"))
+		m = match(r"^\s*(S|\d+):[^*]*(\*?)", line); m === nothing && continue
+		n = m[1] == "S" ? 0 : parse(Int, m[1]); top = max(top, n)
+		m[2] == "*" && (state = n)
+	end
+	state < 0 && error("$card: pp_dpm_sclk marks no active state")
+	(; force, state, top)
+end
+const SETTLE = Ref(5.0)                                    # s a clock gets to reach its state (an RX 550: 0.3 s up, 1.2 s down)
+"""
+    powered(f, cards, run = nothing; high = true)
+
+`f(at)` with the cards forced high, and back at auto however it ends (`high = false` leaves the level alone). `f` calls
+`at(:launch)` right before it submits its first kernel and `at(:running)` once all are submitted. With `KERNEL_DPM_TRACE=1`
+in the environment and a mux run's id, the cards' readings go out as that run's `dpm` events.
+"""
+function powered(f, cards, run = nothing; high::Bool = true)
+	trace = run !== nothing && get(ENV, "KERNEL_DPM_TRACE", "") == "1"
+	over = Threads.Atomic{Bool}(false); watch = nothing
+	function reading(phase, reached = p -> true)          # what the cards read once each has reached its state, or when the time for it is up
+		try
+			t = time(); ps = power.(cards)
+			while !all(reached, ps) && time() - t < SETTLE[] && !(phase == :running && over[])
+				sleep(0.05); ps = power.(cards)
+			end
+			emit("dpm", :run => run, :phase => String(phase), :dies => collect(cards), :force => [p.force for p in ps],
+				:sclk => [p.state for p in ps], :top => [p.top for p in ps])
+		catch e
+			emit("dpm", :run => run, :phase => String(phase), :error => sprint(showerror, e))
+		end
+	end
+	function at(phase)
+		trace || return
+		phase == :running || return reading(phase)
+		watch = Threads.@spawn begin
+			reading(:running, p -> p.state == p.top)
+			while !over[]
+				sleep(0.2); over[] || reading(:running)
+			end
+		end
+		nothing
+	end
+	trace && reading(:before)
+	try
+		high && level!(cards, "high")
+		f(at)
+	finally
+		over[] = true
+		try
+			watch === nothing || wait(watch)
+		finally
+			high && level!(cards, "auto")
+		end
+		trace && reading(:after, p -> p.force == "auto" && p.state == 0)
+	end
+end
+
 """
     serve(f; positions, max_new, slots = 1, vision = false, encode = nothing)
 
