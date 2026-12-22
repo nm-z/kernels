@@ -94,8 +94,8 @@ func (p *proc) uptime() time.Duration {
 
 func (p *proc) exitDescription() string { return describeExit(p.err) }
 
-// startProc launches the service's command.
-func (s *Server) startProc(e *Service) (*proc, error) {
+// startProc launches the service's command in the place it was given.
+func (s *Server) startProc(e *Service, g *grant) (*proc, error) {
 	if err := os.MkdirAll(s.logDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -106,14 +106,16 @@ func (s *Server) startProc(e *Service) (*proc, error) {
 	cfg := e.cfg
 	env := append(os.Environ(), "MUX_SOCK="+s.cfg.Socket, "MUX_SERVICE="+e.name, "MUX_SERVICE_DIR="+cfg.Dir)
 	setenv := []string{"--setenv=MUX_SOCK=" + s.cfg.Socket, "--setenv=MUX_SERVICE=" + e.name, "--setenv=MUX_SERVICE_DIR=" + cfg.Dir}
-	keys := make([]string, 0, len(cfg.Env))
-	for k := range cfg.Env {
-		keys = append(keys, k)
-	}
-	sortStrings(keys)
-	for _, k := range keys {
-		env = append(env, k+"="+cfg.Env[k])
-		setenv = append(setenv, "--setenv="+k+"="+cfg.Env[k])
+	for _, vars := range []map[string]string{s.cards.dieEnv(g.dies), cfg.Env} { // (service.yaml has the last word)
+		keys := make([]string, 0, len(vars))
+		for k := range vars {
+			keys = append(keys, k)
+		}
+		sortStrings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+vars[k])
+			setenv = append(setenv, "--setenv="+k+"="+vars[k])
+		}
 	}
 	p := &proc{log: lf, exited: make(chan struct{})}
 	var cmd *exec.Cmd

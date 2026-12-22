@@ -33,6 +33,9 @@ func (r *runID) UnmarshalJSON(b []byte) error {
 type msg struct {
 	Op string `json:"op"`
 
+	// the first line when dsh leads the mux of another machine here (place.go)
+	From string `json:"from"`
+
 	// register
 	Service   string `json:"service"`
 	Kind      string `json:"kind"`
@@ -369,7 +372,10 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 	var reg msg
-	if err := json.Unmarshal(line, &reg); err != nil || reg.Op != "register" {
+	if err := json.Unmarshal(line, &reg); err == nil && reg.From != "" && uid == os.Getuid() {
+		s.answerMux(nc, br, reg.From)
+		return
+	} else if err != nil || reg.Op != "register" {
 		refuse(nc, "the first line must be a register")
 		return
 	}
