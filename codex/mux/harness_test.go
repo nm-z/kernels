@@ -31,6 +31,7 @@ type epSpec struct {
 	gguf     string
 	display  string // service.yaml display:
 	cfgGGUF  string // the gguf: in service.yaml, when the engine process must not be given it
+	device   string // service.yaml device: (default "test device")
 	compat   bool   // this service is the compat service, fronted by a compat listener
 }
 
@@ -108,9 +109,13 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 		if sp.cfgGGUF != "" {
 			gguf = sp.cfgGGUF
 		}
+		device := sp.device
+		if device == "" {
+			device = "test device"
+		}
 		cfg.Services = append(cfg.Services, &ServiceConfig{
 			Name: sp.name, Display: sp.display, Dir: dir, Up: true, Kind: kind, GGUF: gguf, Ctx: ctxN, Efforts: efforts, Vision: kind == KindEngine || kind == KindShim,
-			Device: "test device", Command: []string{os.Args[0]}, Cwd: dir, Env: env, PostStop: sp.postStop, Restart: restart,
+			Device: device, Command: []string{os.Args[0]}, Cwd: dir, Env: env, PostStop: sp.postStop, Restart: restart,
 		})
 		if sp.compat {
 			cfg.CompatListen, cfg.CompatService = "127.0.0.1:0", sp.name
@@ -127,6 +132,9 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 	}
 	if opts.LoadModel == nil {
 		opts.LoadModel = func(string) (Model, error) { return fakeModel{}, nil }
+	}
+	if opts.cards == nil {
+		opts.cards = cardsOn(t) // not those of the machine that runs the tests
 	}
 	if opts.JobProgressEvery == 0 {
 		opts.JobProgressEvery = 400 * time.Millisecond

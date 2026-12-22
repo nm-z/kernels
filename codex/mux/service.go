@@ -106,7 +106,6 @@ type Service struct {
 	models       []string  // a shim: the models its provider offers, as last reported
 	lastProgress time.Time // a job's last progress (or its registration)
 	jobRes       *jobResult
-	device       string // an embed service reports its own
 	active       int
 	queued       int
 
@@ -175,14 +174,17 @@ func (e *Service) Info() ServiceInfo {
 
 func (e *Service) infoLocked() ServiceInfo {
 	in := ServiceInfo{
-		Name: e.name, Kind: e.kind, State: e.state, Reason: e.reason, Device: e.cfg.Device, Ctx: e.cfg.Ctx,
+		Name: e.name, Kind: e.kind, State: e.state, Reason: e.reason, Ctx: e.cfg.Ctx,
 		Since: e.since.Format(time.RFC3339), Last: e.last, Progress: e.progress, Log: e.logPath, Up: e.desired,
 		Active: e.active, Queued: e.queued, Vision: e.cfg.Vision, Efforts: e.cfg.Efforts, Models: e.models,
 		ModelInfo: e.modelInfo,
 		Withdrawn: e.kind == KindShim && e.models != nil && len(e.models) == 0,
 	}
-	if e.device != "" && in.Device == "" {
-		in.Device = e.device
+	// what the running service says, else what its file says and the machine has
+	if e.conn != nil && e.conn.device != "" {
+		in.Device = e.conn.device
+	} else {
+		in.Device = e.s.cards.check(e.cfg.Device)
 	}
 	if e.p != nil {
 		in.PID = e.p.pid
@@ -265,9 +267,6 @@ func (e *Service) attach(c *svcConn) error {
 	}
 	e.conn = c
 	e.reason = ""
-	if c.device != "" {
-		e.device = c.device
-	}
 	if e.kind == KindShim {
 		e.capacity = c.capacity
 	}

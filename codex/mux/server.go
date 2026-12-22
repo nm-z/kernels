@@ -31,6 +31,8 @@ type Options struct {
 
 	JobProgressEvery time.Duration // a job must send progress at least this often (default 10 s)
 	JobFinishGrace   time.Duration // how long a job's process may linger after `finished` (default 30 s)
+
+	cards *cards // this machine's, but for tests
 }
 
 // Server is mux.
@@ -40,6 +42,7 @@ type Server struct {
 	svcs        map[string]*Service
 	order       []*Service
 	models      modelCache
+	cards       *cards
 	logDir      string
 	systemd     bool
 	killGrace   time.Duration
@@ -113,6 +116,10 @@ func New(o Options) (*Server, error) {
 	s.finishGrace = o.JobFinishGrace
 	if s.finishGrace == 0 {
 		s.finishGrace = 30 * time.Second
+	}
+	s.cards = o.cards
+	if s.cards == nil {
+		s.cards = newCards()
 	}
 	s.unit = o.Unit
 	if s.unit == "" {

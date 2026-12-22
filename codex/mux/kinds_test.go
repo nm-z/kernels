@@ -352,7 +352,7 @@ func TestEmbeddingReadiness(t *testing.T) {
 func TestEmbeddings(t *testing.T) {
 	e := startEmbed(t, "embed")
 	in := e.srv.Service("emb").Info()
-	if in.Kind != KindEmbed || in.Dims != 4 || in.Device != "test device" && in.Device != "fake embed gpu" {
+	if in.Kind != KindEmbed || in.Dims != 4 || in.Device != "fake embed gpu" {
 		t.Errorf("info %+v", in)
 	}
 	texts := []string{"alpha", "bb", "c", "dddd", "eeeee", "ffffff", "g"}

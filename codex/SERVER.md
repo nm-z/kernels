@@ -11,6 +11,9 @@ Unix socket. Clients use HTTP.
 `services/NAME/service.yaml` (+ the service's code): `kind` (`engine|shim|embed|job`), `display` (the name web chat shows), `gguf` (engines:
 tokenizer + chat template), `ctx`, `efforts`, `vision`, `device`, `command`, `cwd` (default: the folder),
 `env`, `post_stop`, `restart` (`on-failure`: 10 s, 20 s … 5 min; jobs default to `no`).
+`device` names the graphics cards the service needs, with their number (`4x Radeon Pro V340`). A registered service
+that reports its device is listed with that. For any other, mux looks for the cards on the PCI bus under the names of
+`pci.ids`, and lists `missing: …; here: …` when they are not all there. A text that names no card is shown as it is.
 `~/.config/mux/mux.yaml` (example: hosts/sentry.yaml): `listen`, `socket`, `services_dir`,
 `services: {NAME: {up: bool}}`, and for web chat `compat_listen` + `compat_service` (a second address that serves only
 the llama.cpp face of one service: `/v1/models`, `/props`, `/v1/chat/completions`). The process gets `MUX_SOCK`, `MUX_SERVICE`, `MUX_SERVICE_DIR`.

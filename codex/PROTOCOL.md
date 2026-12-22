@@ -44,7 +44,7 @@ gguf: /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf   # engine: tokenizer 
 ctx: 262144                        # engine, shim: context window broadcast to clients
 efforts: [none, low, medium, high, xhigh]   # engine default; a shim takes every effort a client sends
 vision: false
-device: sentry 4x Radeon Pro V340 (gfx900)
+device: 4x Radeon Pro V340 (gfx900)   # the cards it needs, as lspci names them; mux says when they are missing
 command: [/usr/bin/julia, -t, "24", qwen3.8-27b.jl, --model, /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf]
 cwd: /data/models/q27
 env: {JULIA_DEPOT_PATH: /data/julia-depot}
