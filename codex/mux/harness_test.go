@@ -33,6 +33,8 @@ type epSpec struct {
 	cfgGGUF  string // the gguf: in service.yaml, when the engine process must not be given it
 	device   string // service.yaml device: (default "test device")
 	compat   bool   // this service is the compat service, fronted by a compat listener
+	needs    *Needs // service.yaml needs:
+	down     bool   // it is not wanted up at first
 }
 
 type tenv struct {
@@ -64,7 +66,7 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 	dir := shortDir(t)
 	out := filepath.Join(dir, "out")
 	os.MkdirAll(out, 0o755)
-	cfg := &Config{Listen: "127.0.0.1:0", Socket: filepath.Join(dir, "s.sock")}
+	cfg := &Config{Listen: "127.0.0.1:0", Socket: filepath.Join(dir, "s.sock"), Fleet: []string{"one", "two"}}
 	for _, sp := range specs {
 		env := map[string]string{"MUX_FAKE_ENGINE": sp.scenario, "MUX_FAKE_OUT": out}
 		if sp.slots > 0 {
@@ -114,7 +116,7 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 			device = "test device"
 		}
 		cfg.Services = append(cfg.Services, &ServiceConfig{
-			Name: sp.name, Display: sp.display, Dir: dir, Up: true, Kind: kind, GGUF: gguf, Ctx: ctxN, Efforts: efforts, Vision: kind == KindEngine || kind == KindShim,
+			Name: sp.name, Display: sp.display, Dir: dir, Up: !sp.down, Needs: sp.needs, Kind: kind, GGUF: gguf, Ctx: ctxN, Efforts: efforts, Vision: kind == KindEngine || kind == KindShim,
 			Device: device, Command: []string{os.Args[0]}, Cwd: dir, Env: env, PostStop: sp.postStop, Restart: restart,
 		})
 		if sp.compat {
@@ -135,6 +137,9 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 	}
 	if opts.cards == nil {
 		opts.cards = cardsOn(t) // not those of the machine that runs the tests
+	}
+	if opts.dsh == nil {
+		opts.dsh = &dsh{socket: filepath.Join(dir, "no-dsh.sock"), within: 2 * time.Second} // nor its daemon
 	}
 	if opts.JobProgressEvery == 0 {
 		opts.JobProgressEvery = 400 * time.Millisecond

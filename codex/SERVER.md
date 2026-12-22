@@ -14,6 +14,7 @@ tokenizer + chat template), `ctx`, `efforts`, `vision`, `device`, `command`, `cw
 `device` names the graphics cards the service needs, with their number (`4x Radeon Pro V340`). A registered service
 that reports its device is listed with that. For any other, mux looks for the cards on the PCI bus under the names of
 `pci.ids`, and lists `missing: …; here: …` when they are not all there. A text that names no card is shown as it is.
+`needs` says what the service takes while it runs (PROTOCOL.md, "Where a service starts").
 `~/.config/mux/mux.yaml` (example: hosts/sentry.yaml): `listen`, `socket`, `services_dir`,
 `services: {NAME: {up: bool}}`, and for web chat `compat_listen` + `compat_service` (a second address that serves only
 the llama.cpp face of one service: `/v1/models`, `/props`, `/v1/chat/completions`). The process gets `MUX_SOCK`, `MUX_SERVICE`, `MUX_SERVICE_DIR`.
@@ -44,8 +45,12 @@ register. A dev run outside systemd uses process groups (`MUX_SUPERVISOR=systemd
 
     mux serve [-f FILE]         the daemon
     mux ps                      every service: kind, state, pid, last run or job progress
-    mux up NAME | down NAME     desired state; rewrites `up:` (`up` re-runs a done job)
+    mux up NAME [-on MACHINE]   start it where there is room, or on MACHINE; rewrites `up:` there (re-runs a done job)
+    mux down NAME               stop it on this machine; rewrites `up:`
     mux events [-since TS]      recorded events since TS (RFC 3339 or Unix seconds), then live
+
+When `up` starts nothing it ends with 1 and says why with the numbers, and `mux ps` shows the same under its table. A
+service that runs without a lease has a line there too: `sentry/qwen3.8-27b: no lease, dsh: there is no op place`.
 
 ## Logs and events
 

@@ -41,6 +41,9 @@ func TestConfigSentry(t *testing.T) {
 		!strings.HasSuffix(e.Dir, "services/qwen3.8-27b") {
 		t.Fatalf("service: %+v", e)
 	}
+	if g := e.Needs.GPU; g.Kind != "gfx900" || g.Dies != 4 || !g.Alone || strings.Join(c.Fleet, " ") != "engi archy sentry benji" {
+		t.Fatalf("needs %+v, fleet %v", g, c.Fleet)
+	}
 }
 
 func mustAbs(t *testing.T, p string) string {
@@ -166,6 +169,7 @@ func TestConfigRejects(t *testing.T) {
 		"shim no ctx":    "kind: shim\ncommand: [x]",
 		"no command":     "kind: embed",
 		"bad restart":    "kind: job\ncommand: [x]\nrestart: sometimes",
+		"unknown need":   "kind: job\ncommand: [x]\nneeds: {memory: 1}",
 	} {
 		writeService(t, dir, "s", svc)
 		if _, err := loadConfig([]byte(host), ""); err == nil {
