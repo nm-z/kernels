@@ -33,6 +33,8 @@ type Options struct {
 	JobFinishGrace   time.Duration // how long a job's process may linger after `finished` (default 30 s)
 
 	cards    *cards                          // this machine's, but for tests
+	dsh      *dsh                            // likewise
+	meminfo  string                          // likewise
 	services func(net.Listener) net.Listener // the listener services register at, as a test wants it
 }
 
@@ -44,6 +46,8 @@ type Server struct {
 	order       []*Service
 	models      modelCache
 	cards       *cards
+	dsh         dsh
+	meminfo     string // the kernel's word on the memory of this machine
 	logDir      string
 	systemd     bool
 	killGrace   time.Duration
@@ -125,6 +129,14 @@ func New(o Options) (*Server, error) {
 	s.cards = o.cards
 	if s.cards == nil {
 		s.cards = newCards()
+	}
+	s.dsh = dsh{socket: dshSocket(), within: dshPlaceWithin}
+	if o.dsh != nil {
+		s.dsh = *o.dsh
+	}
+	s.meminfo = "/proc/meminfo"
+	if o.meminfo != "" {
+		s.meminfo = o.meminfo
 	}
 	s.unit = o.Unit
 	if s.unit == "" {
@@ -230,6 +242,9 @@ func (s *Server) Start() error {
 			defer s.wg.Done()
 			e.loop()
 		}(e)
+		if e.cfg.Needs != nil {
+			go s.offer(e)
+		}
 	}
 	s.hub.Publish("mux.start", map[string]any{"listen": hl.Addr().String(), "services": len(s.order)})
 	sdNotify("READY=1") // (the listeners are bound: a client that waited on the restart can connect now)
@@ -266,7 +281,8 @@ func (s *Server) Shutdown() {
 	s.hub.Close()
 }
 
-// SetServiceUp changes a service's desired state and rewrites `up:` in the host file.
+// SetServiceUp changes a service's desired state on this machine and rewrites `up:` in the host file. Up finds a place
+// for it first.
 func (s *Server) SetServiceUp(name string, up bool) error {
 	e := s.svcs[name]
 	if e == nil {

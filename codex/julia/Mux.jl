@@ -5,6 +5,7 @@
 #   include("Mux.jl"); using .Mux
 #   Mux.serve(positions = 262144, max_new = 8192, slots = 1) do r     # r::Mux.Run, in its own task
 #       ... run r.ids (stop at r.stop, at most r.max_new new tokens) ...
+#       Mux.cached!(r, n)                # the prompt's first n positions are already in the state (not run)
 #       Mux.prefill!(r, done)            # prompt positions run so far (rate-limited here)
 #       Mux.tokens!(r, ids)              # new token ids, as they are made
 #       Mux.idle!(r, pct)                # the idle % of the run so far, measured by the engine
@@ -95,7 +96,9 @@ mutable struct Run
     stopflag::Threads.Atomic{Bool}
     finished::Bool
     idle::Float64                  # the engine's live idle % of the run so far (NaN: not measured yet)
+    cached::Int                    # prompt positions the engine already holds (not run: prefill's total leaves them out)
 end
+ptotal(r::Run) = length(r.ids) - r.cached
 struct Conn
     io::IO
     lk::ReentrantLock
@@ -118,9 +121,11 @@ function emit(event::AbstractString, data::Pair...)
     nothing
 end
 
-"Prompt positions run so far (`done` of the run's `length(r.ids)`)."
+"The prompt's first `n` positions are already in the engine's state (call before `prefill!`); mux reports them as cached."
+cached!(r::Run, n::Integer) = (r.cached = clamp(n, 0, length(r.ids)); nothing)
+"Prompt positions run so far (`done` of the run's `length(r.ids)` less those cached)."
 function prefill!(r::Run, done::Integer)
-    now = time(); total = length(r.ids); done = min(done, total)
+    now = time(); total = ptotal(r); done = min(done, total)
     done <= r.prefilled && return
     r.prefilled = done
     done == total && (r.tpre = now)
@@ -132,7 +137,7 @@ end
 function tokens!(r::Run, ids)
     isempty(ids) && return
     now = time()
-    r.prefilled < length(r.ids) && prefill!(r, length(r.ids))
+    r.prefilled < ptotal(r) && prefill!(r, ptotal(r))
     r.ntok == 0 && (r.tfirst = now)
     r.ntok += length(ids)
     send(r, jobj(:op => "tokens", :id => r.id, :ids => collect(Int, ids)))
@@ -151,13 +156,84 @@ idle!(r::Run, pct::Real) = (r.idle = Float64(pct); nothing)
 "The run's end, with the engine's measured values."
 function done!(r::Run; prefill_tps, decode_tps, idle_pct, stopped::Bool)
     r.finished && return
-    r.prefilled < length(r.ids) && prefill!(r, length(r.ids))
+    r.prefilled < ptotal(r) && prefill!(r, ptotal(r))
     stats!(r)
     send(r, jobj(:op => "done", :id => r.id, :prompt => length(r.ids), :generated => r.ntok,
         :prefill_tps => Float64(prefill_tps), :decode_tps => Float64(decode_tps), :idle_pct => Float64(idle_pct), :stopped => stopped))
     r.finished = true
 end
 fail!(r::Run, msg) = (r.finished || send(r, jobj(:op => "error", :id => r.id, :message => msg)); r.finished = true)
+
+# ---- the cards' power states (PROTOCOL.md, "Request power measurements") ----
+# A card is its PCI address ("0000:04:00.0"); the files are amdgpu's (docs.kernel.org/gpu/amdgpu/thermal.html).
+const PCI = Ref("/sys/bus/pci/devices")
+levelfile(card) = joinpath(PCI[], card, "power_dpm_force_performance_level")
+"Set the cards' performance level, `auto` or `high`. A card that does not take it shows in what `power` reads back."
+level!(cards, level) = foreach(c -> try write(levelfile(c), level) catch end, cards)
+"""
+    power(card)
+
+The level the driver reports, the graphics clock's active state and its highest one. State 0 is the lowest; a clock in
+deep sleep, which the driver lists as `S:`, counts as 0.
+"""
+function power(card)
+	force = String(strip(read(levelfile(card), String))); state = -1; top = -1
+	for line in eachline(joinpath(PCI[], card, "pp_dpm_sclk"))
+		m = match(r"^\s*(S|\d+):[^*]*(\*?)", line); m === nothing && continue
+		n = m[1] == "S" ? 0 : parse(Int, m[1]); top = max(top, n)
+		m[2] == "*" && (state = n)
+	end
+	state < 0 && error("$card: pp_dpm_sclk marks no active state")
+	(; force, state, top)
+end
+const SETTLE = Ref(5.0)                                    # s a clock gets to reach its state (an RX 550: 0.3 s up, 1.2 s down)
+"""
+    powered(f, cards, run = nothing; high = true)
+
+`f(at)` with the cards forced high, and back at auto however it ends (`high = false` leaves the level alone). `f` calls
+`at(:launch)` right before it submits its first kernel and `at(:running)` once all are submitted. With `KERNEL_DPM_TRACE=1`
+in the environment and a mux run's id, the cards' readings go out as that run's `dpm` events.
+"""
+function powered(f, cards, run = nothing; high::Bool = true)
+	trace = run !== nothing && get(ENV, "KERNEL_DPM_TRACE", "") == "1"
+	over = Threads.Atomic{Bool}(false); watch = nothing
+	function reading(phase, reached = p -> true)          # what the cards read once each has reached its state, or when the time for it is up
+		try
+			t = time(); ps = power.(cards)
+			while !all(reached, ps) && time() - t < SETTLE[] && !(phase == :running && over[])
+				sleep(0.05); ps = power.(cards)
+			end
+			emit("dpm", :run => run, :phase => String(phase), :dies => collect(cards), :force => [p.force for p in ps],
+				:sclk => [p.state for p in ps], :top => [p.top for p in ps])
+		catch e
+			emit("dpm", :run => run, :phase => String(phase), :error => sprint(showerror, e))
+		end
+	end
+	function at(phase)
+		trace || return
+		phase == :running || return reading(phase)
+		watch = Threads.@spawn begin
+			reading(:running, p -> p.state == p.top)
+			while !over[]
+				sleep(0.2); over[] || reading(:running)
+			end
+		end
+		nothing
+	end
+	trace && reading(:before)
+	try
+		high && level!(cards, "high")
+		f(at)
+	finally
+		over[] = true
+		try
+			watch === nothing || wait(watch)
+		finally
+			high && level!(cards, "auto")
+		end
+		trace && reading(:after, p -> p.force == "auto" && p.state == 0)
+	end
+end
 
 """
     serve(f; positions, max_new, slots = 1, vision = false, encode = nothing)
@@ -177,7 +253,7 @@ function serve(f; positions::Integer, max_new::Integer, slots::Integer = 1, visi
             ctx = m["ctx"]; @info "mux: registered as $ep, context $ctx"
         elseif op == "run"
             r = Run(m["id"], Int.(m["ids"]), m["max_new"], Int.(m["stop"]), get(m, "images", Any[]), c,
-                    time(), 0.0, 0.0, 0, 0, 0.0, Threads.Atomic{Bool}(false), false, NaN)
+                    time(), 0.0, 0.0, 0, 0, 0.0, Threads.Atomic{Bool}(false), false, NaN, 0)
             runs[r.id] = r
             Threads.@spawn begin
                 Base.acquire(free)

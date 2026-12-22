@@ -1,0 +1,50 @@
+# A run of hours, started by hand only. What can run is in the Makefile (MEASURES): a new one needs no change here.
+#   gh workflow run measure.yml -R nm-z/kernels --ref BRANCH -f target=WORD
+name: Measure
+run-name: make ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: A word of MEASURES in the Makefile
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: make ${{ inputs.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TARGET: ${{ inputs.target }}
+      OUT: ${{ github.workspace }}/build/out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
+        with:
+          version: '1.13'
+      - name: Look for the target in the Makefile
+        id: known
+        run: |
+          for word in $(make -s measures); do
+            [ "$word" = "$TARGET" ] && exit 0
+          done
+          echo "::error::MEASURES in the Makefile has no such word. It has: $(make -s measures | tr '\n' ' ')"
+          exit 1
+      # Its limit is below that of the job, so that what it wrote is uploaded after a run that took too long.
+      - name: Run it
+        timeout-minutes: 340
+        run: |
+          mkdir -p "$OUT"
+          make "$TARGET" OUT="$OUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.known.outcome == 'success'
+        with:
+          name: ${{ inputs.target }}
+          path: build/out

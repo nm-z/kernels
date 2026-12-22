@@ -185,6 +185,7 @@ func fakeShimRun(f *fakeSvc, sc, id string, cancel chan struct{}) {
 // embed_err.
 func fakeEmbed(sc string) {
 	f := newFakeSvc()
+	f.note("dies", fmt.Sprintf("%s|%s|%s\n", os.Getenv("DSH_GPUS"), os.Getenv("ROCR_VISIBLE_DEVICES"), os.Getenv("CUDA_VISIBLE_DEVICES")))
 	f.register(map[string]any{"kind": "embed", "dims": 4, "max_batch": 3, "device": "fake embed gpu"})
 	for {
 		m, line := f.read()
