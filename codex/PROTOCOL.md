@@ -239,21 +239,44 @@ state 0 to state 7 and 1.2 s back.
 cards: it forces the clocks high, sets them back however the run ends, and sends the
 readings when the engine's environment has `KERNEL_DPM_TRACE=1`.
 
-From the repository root on a machine with the patched Codex CLI,
+### The check that every engine passes
+
+`cmd/dpm` has Codex ask the engine twice, the second time to cancel, and checks
+
+1. before each request every die is at auto and in its lowest state,
+2. the dies are forced high before the kernel is launched, and are in their
+   highest state in every reading while it runs,
+3. after the finished and after the cancelled request every die is at auto and in its lowest state,
+4. a picture of Codex taken during each run shows the prefill or decode
+   progress that the run's own stream had, read by OCR,
+5. all of it ends within 230 seconds.
+
+An engine without the readings fails it. Set `KERNEL_DPM_TRACE=1` in the engine's `env`.
+In `codex`, on a machine with a Codex CLI that shows mux's progress,
 Konsole, kwin-mcp, Tesseract, bubblewrap and a Codex model catalog, run
 
 ```sh
-go run test/dpm.go -model qwen3.8-27b -dies 4 -out "$HOME/Scratchpad/dpm-complete"
-go run test/dpm.go -model qwen3.8-27b -dies 4 -cancel -out "$HOME/Scratchpad/dpm-cancel"
+go run ./cmd/dpm -model qwen3.8-27b -dies 4 -out "$HOME/Scratchpad/dpm"
 ```
 
-Use a fresh directory for each run. The default mux origin is
-`http://127.0.0.1:18100`. Select a different local mux with `-mux`.
-The observer uses a private KWin session with its viewer closed. It
-matches the response ID to the run and checks the on-screen progress
-numbers against that response's stream. Missing instrumentation fails
-the check. The output contains three screenshots, the OCR transcript and
-the run's measurements. The observer stops after 230 seconds.
+Each push to GitHub builds it too, for machines where nothing may be built:
+`gh run download -R nm-z/kernels -n programs-tests` brings it as `dpm`.
+
+Use a fresh directory for each run. It gets three pictures, the OCR text and the
+readings of each request. The default mux origin is `http://127.0.0.1:18100`; `-mux`
+selects another local mux and `-codex` another Codex. Codex runs in a private KWin
+session with an empty project and few tools: the request takes under 3,000 positions, so that
+it fits an engine that holds 4,096. Codex shows the progress until the answer's first letters arrive. An engine
+that prefills faster than about 1,000 tok/s is seen in the decode, while it reasons: name an effort that
+reasons with `-effort`. The default is the engine's lowest.
+
+The private desktop is drawn on a graphics card too, and that wakes it: on a Radeon RX 550 it took 3% of the
+card's time and kept the clock at auto off state 0. Where the desktop would be drawn on one of the
+engine's cards, run the check on another machine and name the engine's mux with `-mux`. The same goes for any
+other desktop on those cards during the check.
+
+`codex/julia/test/card.jl` is an engine with no model that takes a real amdgpu card
+through the same states, to try the check itself where no engine's cards are.
 
 ## Clients ↔ mux (HTTP)
 
