@@ -198,6 +198,19 @@ streaming and cancellation, including for simultaneous runs in one session.
 
 mux → embed: `run` with `id`, `texts`. Runs past the first may arrive before it ends (up to `slots`); answer each by its `id`.
 
+### decide: typed questions about a text
+
+| decide → mux | fields | when |
+|---|---|---|
+| `register` | `slots` (runs at once, default 1) | first |
+| `models` | `models` (the names of its sources, the one asked first on top) | after registration and whenever the list changes |
+| `route` | `id`, `trying` (the source asked now), `failed` (`SOURCE: reason` for each one given up on) | every time another source is asked |
+| `answers` | `id`, `answers` (`{KEY: {type, choice, source}}`, one for every question, and what else the source says about it), `sources` (who answered), `failed` | last |
+| `error` | `id`, `message` | no source could answer |
+
+mux → decide: `run` with `id`, `state` (the text), `questions` (`{KEY: {type, instructions, criteria}}`) and `model` (the source
+that a request for `SERVICE/SOURCE` named, else null). A question without an answer in `answers` breaks rule 5.
+
 ### job: finite work (training, embedding a large set, a backfill)
 
 | job → mux | fields | when |
