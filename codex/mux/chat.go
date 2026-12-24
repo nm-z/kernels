@@ -71,8 +71,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, s.modelNotFound(probe.Model))
 		return
 	}
-	if svc.kind == KindEmbed {
-		writeAPIError(w, badRequest("not_a_chat_model", "model", "%s is an embedding model: use POST /v1/embeddings", svc.name))
+	if aerr := notChat(svc); aerr != nil {
+		writeAPIError(w, aerr)
 		return
 	}
 	pr, aerr := prepareChat(body, svc.cfg)

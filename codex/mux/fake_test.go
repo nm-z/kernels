@@ -25,6 +25,8 @@ func TestMain(m *testing.M) {
 			fakeShim(sc)
 		case KindEmbed:
 			fakeEmbed(sc)
+		case KindDecide:
+			fakeDecide(sc)
 		case KindJob:
 			fakeJob(sc)
 		default:

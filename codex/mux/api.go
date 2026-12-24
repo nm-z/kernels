@@ -15,6 +15,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	mux.HandleFunc("/props", s.handleProps)
 	mux.HandleFunc("/v1/embeddings", s.handleEmbeddings)
+	mux.HandleFunc("/v1/decisions", s.handleDecisions)
 	mux.HandleFunc("/v1/models", s.handleModels)
 	mux.HandleFunc("/v1/services", s.handleServices)
 	mux.HandleFunc("/v1/services/", s.handleServiceAction)
@@ -71,7 +72,7 @@ func methodNotAllowed(w http.ResponseWriter, allow string) {
 	writeAPIError(w, &apiError{Status: http.StatusMethodNotAllowed, Type: "invalid_request_error", Code: "method_not_allowed", Message: "use " + allow})
 }
 
-// handleModels lists what a client can ask for by name: engines, shims and embedding services.
+// handleModels lists what a client can ask for by name: engines, shims, embedding and decide services.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, "GET")
@@ -86,6 +87,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		m := map[string]any{"id": in.Name, "object": "model", "kind": in.Kind, "vision": in.Vision, "state": in.State}
 		if in.Kind == KindEmbed {
 			m["dims"] = in.Dims
+		} else if in.Kind == KindDecide {
+			m["models"] = in.Models
 		} else {
 			m["ctx"] = in.Ctx
 			m["efforts"] = in.Efforts

@@ -15,6 +15,7 @@ const (
 	KindEngine = "engine"
 	KindShim   = "shim"
 	KindEmbed  = "embed"
+	KindDecide = "decide"
 	KindJob    = "job"
 )
 
@@ -226,11 +227,11 @@ func ParseService(name, dir string, b []byte) (*ServiceConfig, error) {
 	s.GGUF = expandHome(s.GGUF, home)
 	s.Cwd = expandHome(s.Cwd, home)
 	switch s.Kind {
-	case KindEngine, KindShim, KindEmbed, KindJob:
+	case KindEngine, KindShim, KindEmbed, KindDecide, KindJob:
 	case "":
-		return nil, fmt.Errorf("kind: required (engine, shim, embed or job)")
+		return nil, fmt.Errorf("kind: required (engine, shim, embed, decide or job)")
 	default:
-		return nil, fmt.Errorf("kind: %q is none of engine, shim, embed, job", s.Kind)
+		return nil, fmt.Errorf("kind: %q is none of engine, shim, embed, decide, job", s.Kind)
 	}
 	if len(s.Command) == 0 {
 		return nil, fmt.Errorf("command: required")

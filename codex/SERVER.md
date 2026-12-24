@@ -1,14 +1,14 @@
 # Running mux
 
 mux (PROTOCOL.md) is the one process on a host that serves AI. Everything AI here is a **service**: a
-process mux starts and stops itself (an engine, a shim, an embed server, a job) that registers over a
+process mux starts and stops itself (an engine, a shim, an embed server, a decide service, a job) that registers over a
 Unix socket. Clients use HTTP.
 
     cd codex && go build -o bin/mux ./cmd/mux && go test ./...
 
 ## Services and the host file
 
-`services/NAME/service.yaml` (+ the service's code): `kind` (`engine|shim|embed|job`), `display` (the name web chat shows), `gguf` (engines:
+`services/NAME/service.yaml` (+ the service's code): `kind` (`engine|shim|embed|decide|job`), `display` (the name web chat shows), `gguf` (engines:
 tokenizer + chat template), `ctx`, `efforts`, `vision`, `device`, `command`, `cwd` (default: the folder),
 `env`, `post_stop`, `restart` (`on-failure`: 10 s, 20 s … 5 min; jobs default to `no`).
 `device` names the graphics cards the service needs, with their number (`4x Radeon Pro V340`). A registered service
@@ -19,7 +19,7 @@ that reports its device is listed with that. For any other, mux looks for the ca
 `services: {NAME: {up: bool}}`, and for web chat `compat_listen` + `compat_service` (a second address that serves only
 the llama.cpp face of one service: `/v1/models`, `/props`, `/v1/chat/completions`). The process gets `MUX_SOCK`, `MUX_SERVICE`, `MUX_SERVICE_DIR`.
 A service that breaks rule 5 is killed and `failed`: an engine run without prefill lines, stats lines or its
-measured `done`; a shim delta before `ttft` (or an auto shim without `route`); wrong embed vectors; a job with
+measured `done`; a shim delta before `ttft` (or an auto shim without `route`); wrong embed vectors; a decide answer left out; a job with
 no `progress` for 12.5 s or a `pct` outside 0-100. A shim's `run` has `messages` (chat form; images are
 `{"type":"image","img":HASH}` parts), `tools`, `effort`, `images` (`[{img, mime, bytes(base64)}]`).
 

@@ -38,7 +38,7 @@ Each service is a folder `codex/services/NAME/` with its code and `service.yaml`
 
 ```yaml
 # codex/services/qwen3.8-27b/service.yaml
-kind: engine                       # engine | shim | embed | job
+kind: engine                       # engine | shim | embed | decide | job
 display: Qwen3.8-27B               # optional: the name web chat shows (see the llama.cpp face)
 gguf: /data/models/qwen3.8-27b-q5/Qwen3.8-27B.Q5_K_M.gguf   # engine: tokenizer + chat template
 ctx: 262144                        # engine, shim: context window broadcast to clients
@@ -285,6 +285,7 @@ through the same states, to try the check itself where no engine's cards are.
 | `POST /v1/responses` | the OpenAI Responses API, streamed (SSE); engine and shim services |
 | `POST /v1/chat/completions`, `GET /props` | the llama.cpp-compatible face for web chat, below |
 | `POST /v1/embeddings` | the OpenAI embeddings API; embed services |
+| `POST /v1/decisions` | typed questions about a text, below; decide services |
 | `GET /health?model=NAME` | 200 when NAME accepts requests, 503 when disconnected or stopping, 404 for unknown models. Without a model, all enabled embedding services must be ready. A server with no embedding services reports liveness. |
 | `GET /v1/models` | `{"data":[{"id","kind","ctx","efforts","models","model_info","vision","state"}]}`; `model_info` only where a shim reported it |
 | `GET /v1/services` | every service: `name, kind, state, device, pid, ctx, slots, since, last, progress, log, reason, lease, no_lease, models, model_info`, `desktops` for a shim that has opened a browser desktop, and `broken` while a shim's provider does not work |
@@ -295,6 +296,16 @@ through the same states, to try the check itself where no engine's cards are.
 
 Every event is also appended to `~/.local/state/mux/events.db` (SQLite: `events(ts, service, run, type,
 json)`), the one place to look back at what ran.
+
+`POST /v1/decisions` takes the body of the OpenRouter Decisions API:
+
+```json
+{"model":"decide","state":"[0] It is raining.","questions":{"s0":{"type":"choice","instructions":"Is it wet?","criteria":{"yes":"It is.","no":"It is not."}}}}
+```
+
+Without `model` it goes to the only decide service of the host; `SERVICE/SOURCE` asks one source by name. `choice` is the one type
+served. The answer is `{"object":"decisions","model","answers":{"s0":{"type":"choice","choice":"yes","source":"NAME"}},"sources":[…],"failed":[…]}`.
+When no source can answer it is 502, and the message says why each one could not.
 
 `POST /v1/responses` accepts `model`, `input`, `instructions`, `tools`, `reasoning.effort`, `stream` and the
 transport fields Codex sends (`tool_choice`, `parallel_tool_calls`, `store`, `include`, `prompt_cache_key`,

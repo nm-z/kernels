@@ -42,6 +42,7 @@ on each route change (auto shims) and at the first token. `: keepalive` comments
                                      answer carry llama.cpp's `timings` (live while it runs, final at the end)
     GET  /props                      {"default_generation_settings":{"n_ctx"},"modalities":{"vision"},…}: llama.cpp's, for web chat
     POST /v1/embeddings              OpenAI embeddings on an embed service (string or strings; float or base64)
+    POST /v1/decisions               typed questions about a text on a decide service (PROTOCOL.md)
     GET  /v1/models                  {"data":[{"id","kind","ctx","efforts","vision","state"}]}   (embed: "dims")
     GET  /v1/services                {"data":[{name,kind,state,device,pid,ctx,slots,since,last,progress,log,reason}]}
     GET  /v1/capacity                {"sources":[{source,kind,state,remaining,reset_time,tokens_served_today}]}
