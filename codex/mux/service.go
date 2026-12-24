@@ -66,7 +66,8 @@ type LastRun struct {
 	InputTokens  any       `json:"input_tokens"`
 	OutputTokens any       `json:"output_tokens"`
 	TotalTokens  any       `json:"total_tokens"`
-	Texts        int       `json:"texts,omitempty"` // embed
+	Texts        int       `json:"texts,omitempty"`     // embed
+	Questions    int       `json:"questions,omitempty"` // decide
 	At           time.Time `json:"at"`
 }
 

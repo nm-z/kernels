@@ -24,7 +24,7 @@ type epSpec struct {
 	restart  string
 	slots    int
 	maxNew   int
-	kind     string // engine (default), shim, embed, job
+	kind     string // engine (default), shim, embed, decide, job
 	postStop []string
 	efforts  []string
 	extraEnv map[string]string
@@ -102,7 +102,7 @@ func startMuxOpts(t *testing.T, opts Options, specs ...epSpec) *tenv {
 			kind = KindEngine
 		}
 		env["MUX_FAKE_KIND"] = kind
-		if kind == KindEmbed || kind == KindJob {
+		if kind == KindEmbed || kind == KindDecide || kind == KindJob {
 			ctxN, efforts, gguf = 0, nil, ""
 		}
 		if kind == KindShim {

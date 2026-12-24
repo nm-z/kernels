@@ -42,7 +42,7 @@ type msg struct {
 	Kind      string `json:"kind"`
 	Positions int    `json:"positions"` // engine
 	MaxNew    int    `json:"max_new"`   // engine
-	Slots     int    `json:"slots"`     // engine, shim, embed
+	Slots     int    `json:"slots"`     // engine, shim, embed, decide
 	Vision    bool   `json:"vision"`    // engine, shim
 	Auto      bool   `json:"auto"`      // shim
 	Dims      int    `json:"dims"`      // embed
@@ -98,6 +98,10 @@ type msg struct {
 	// embed
 	Vectors [][]float32 `json:"vectors"`
 
+	// decide
+	Answers map[string]json.RawMessage `json:"answers"` // one a question, under its key
+	Sources []string                   `json:"sources"` // who answered
+
 	// job
 	Pct    *float64 `json:"pct"`
 	Detail string   `json:"detail"`
@@ -142,7 +146,7 @@ type svcConn struct {
 
 	positions int // engine
 	maxNew    int // engine
-	slots     int // engine, shim, embed (embed default 1)
+	slots     int // engine, shim, embed, decide (default 1)
 	vision    bool
 	auto      bool   // shim
 	dims      int    // embed
@@ -267,7 +271,7 @@ func (c *svcConn) readLoop(br *bufio.Reader) error {
 
 func (c *svcConn) dispatch(m *msg) {
 	switch m.Op {
-	case "prefill", "tokens", "stats", "done", "error", "route", "model", "ttft", "delta", "tool_call", "vectors":
+	case "prefill", "tokens", "stats", "done", "error", "route", "model", "ttft", "delta", "tool_call", "vectors", "answers":
 		c.mu.Lock()
 		r := c.runs[m.ID]
 		c.mu.Unlock()
@@ -293,7 +297,7 @@ func (c *svcConn) dispatch(m *msg) {
 			c.svc.jobFinished(c, m)
 		}
 	case "models":
-		if c.kind == KindShim {
+		if c.kind == KindShim || c.kind == KindDecide {
 			c.svc.reportModels(c, m.Models, m.ModelInfo)
 		}
 	case "desktops":
