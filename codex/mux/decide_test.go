@@ -1,8 +1,10 @@
 package mux
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -136,4 +138,33 @@ func TestDecisionsFail(t *testing.T) {
 	if in := e.waitState("decide", StateFailed, 5*time.Second); !strings.Contains(in.Reason, `rule 5: no answer to question "b"`) {
 		t.Errorf("reason %q", in.Reason)
 	}
+}
+
+func TestDecisionsCancelled(t *testing.T) {
+	e := startDecide(t, "decide_hang")
+	ctx, leave := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", e.base+"/v1/decisions", strings.NewReader("{"+twoQuestions+"}"))
+	req.Header.Set("Content-Type", "application/json")
+	answered := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		answered <- err
+	}()
+	wait := func(file string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); e.readOut(file) == ""; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("nothing in %s", file)
+			}
+		}
+	}
+	wait("decide.runs")
+	leave()
+	if err := <-answered; err == nil {
+		t.Error("a request without an answer ended well")
+	}
+	wait("cancel")
 }
