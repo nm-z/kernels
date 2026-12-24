@@ -24,12 +24,17 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Model     string                     `json:"model"`
-		State     string                     `json:"state"`
-		Questions map[string]json.RawMessage `json:"questions"`
+		Model     string          `json:"model"`
+		State     string          `json:"state"`
+		Questions json.RawMessage `json:"questions"` // handed on as it came: the order of the labels is part of a question
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeAPIError(w, badRequest("invalid_json", "", "the body needs state (text) and questions (an object): %v", err))
+		return
+	}
+	questions := map[string]json.RawMessage{}
+	if err := json.Unmarshal(req.Questions, &questions); err != nil && len(req.Questions) > 0 {
+		writeAPIError(w, badRequest("invalid_question", "questions", "questions must be an object: %v", err))
 		return
 	}
 	svc, want := s.decider(req.Model)
@@ -49,16 +54,16 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, badRequest("missing_state", "state", "state is required: the text that the questions are about"))
 		return
 	}
-	if len(req.Questions) == 0 {
+	if len(questions) == 0 {
 		writeAPIError(w, badRequest("missing_questions", "questions", "questions has no question"))
 		return
 	}
-	for _, key := range sortedKeys(req.Questions) {
+	for _, key := range sortedKeys(questions) {
 		var q struct {
 			Type     string            `json:"type"`
 			Criteria map[string]string `json:"criteria"`
 		}
-		if err := json.Unmarshal(req.Questions[key], &q); err != nil {
+		if err := json.Unmarshal(questions[key], &q); err != nil {
 			writeAPIError(w, badRequest("invalid_question", "questions", "question %q: %v", key, err))
 			return
 		}
@@ -77,7 +82,7 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 			Message: fmt.Sprintf("model %s is %s", svc.name, state)})
 		return
 	}
-	got, aerr, cancelled := s.decide(r.Context(), svc, conn, req.State, req.Questions, want)
+	got, aerr, cancelled := s.decide(r.Context(), svc, conn, req.State, req.Questions, sortedKeys(questions), want)
 	if cancelled {
 		return
 	}
@@ -122,7 +127,7 @@ type decided struct {
 }
 
 // decide runs one request on the service.
-func (s *Server) decide(ctx context.Context, svc *Service, conn *svcConn, text string, questions map[string]json.RawMessage, want string) (*decided, *apiError, bool) {
+func (s *Server) decide(ctx context.Context, svc *Service, conn *svcConn, text string, questions json.RawMessage, keys []string, want string) (*decided, *apiError, bool) {
 	if !acquireSlot(ctx, svc, conn, nil) {
 		if ctx.Err() != nil {
 			return nil, nil, true
@@ -136,10 +141,10 @@ func (s *Server) decide(ctx context.Context, svc *Service, conn *svcConn, text s
 
 	id := conn.newRunID()
 	started := time.Now()
-	s.hub.Publish("run.start", map[string]any{"service": svc.name, "run": string(id), "questions": len(questions)})
+	s.hub.Publish("run.start", map[string]any{"service": svc.name, "run": string(id), "questions": len(keys)})
 	got := &decided{}
 	end := func(status, reason string) {
-		f := map[string]any{"service": svc.name, "run": string(id), "status": status, "questions": len(questions),
+		f := map[string]any{"service": svc.name, "run": string(id), "status": status, "questions": len(keys),
 			"sources": nonNil(got.sources), "failed": nonNil(got.failed), "ms": time.Since(started).Milliseconds()}
 		if reason != "" {
 			f["reason"] = reason
@@ -170,7 +175,7 @@ func (s *Server) decide(ctx context.Context, svc *Service, conn *svcConn, text s
 					s.hub.Publish("run.route", map[string]any{"service": svc.name, "run": string(id), "trying": nonNil(m.Trying), "failed": nonNil(m.Failed)})
 				case "answers":
 					got.answers, got.sources, got.failed = m.Answers, m.Sources, m.Failed
-					for _, key := range sortedKeys(questions) {
+					for _, key := range keys {
 						if isNull(m.Answers[key]) {
 							why := fmt.Sprintf("rule 5: no answer to question %q", key)
 							s.logf("service %s: %s", svc.name, why)
@@ -179,7 +184,7 @@ func (s *Server) decide(ctx context.Context, svc *Service, conn *svcConn, text s
 							return nil, &apiError{Status: http.StatusBadGateway, Type: "server_error", Code: "service_failed", Message: fmt.Sprintf("model %s was dropped: %s", svc.name, why)}, false
 						}
 					}
-					last = &LastRun{Questions: len(questions), Route: m.Sources, At: time.Now()}
+					last = &LastRun{Questions: len(keys), Route: m.Sources, At: time.Now()}
 					end("done", "")
 					return got, nil, false
 				case "error":
